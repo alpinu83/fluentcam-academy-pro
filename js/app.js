@@ -7,7 +7,7 @@ import {
   buildSystemInstruction,
   pickLessonTargets,
   buildTranscriptionVocabulary,
-} from './tutors.js?v=20261125b';
+} from './tutors.js?v=20261129a';
 import {
   SPEAKING_FOCUS_MODES,
   analyzeConversationSpeaking,
@@ -28,7 +28,7 @@ import { Avatar3DController } from './avatar-3d.js';
 import { buildClassroomToolDeclarations, playRewardChime } from './classroom-tools.js';
 import { ClassroomWhiteboard } from './whiteboard.js';
 import { loadFsrsDeck, ingestLessonIntoFsrsDeck } from './fsrs.js';
-import { createAcademyPages } from './academy-pages.js?v=20261125b';
+import { createAcademyPages } from './academy-pages.js?v=20261129a';
 import {
   generateAiTextbook,
   generateStudyReport,
@@ -220,6 +220,10 @@ const state = {
   // Lesson Mission (3 target expressions) & class timer
   lessonTargets: [],
   wrapUpCueSent: false,
+
+  // Conversation Keeper (never let the class go silent)
+  keeper: null,
+  keeperTimerId: null,
 
   // Live Classroom Metrics & Tools
   studentSpeakingMs: 0,
@@ -1579,6 +1583,182 @@ function sendTutorCue(text, { urgent = false } = {}) {
   scheduleCueFlush(urgent ? 200 : 900);
 }
 
+// ==================== CONVERSATION KEEPER ====================
+// Keeps the lesson talking like a real teacher would. Patterns ported from open-source voice agent
+// frameworks: Pipecat (unanswered user turns, UserIdleProcessor), LiveKit Agents
+// (resume_false_interruption, user_away_timeout) and english-live-tutor (sentence starter after silence).
+//  1. Unanswered turn: the child spoke but the tutor never replied (Gemini 3.8 Live has proactive audio
+//     permanently on and may silently skip a turn) -> cue the tutor with what the child said.
+//  2. False interruption: noise/echo cut the tutor off mid-sentence and the child said nothing
+//     -> the tutor continues where it stopped.
+//  3. Quiet child: escalating help (simpler re-ask -> sentence starter -> fun mini-question).
+//  4. Stuck session: two rescues in a row get no reply -> resume the Live session.
+const KEEPER_IDLE_STEPS_MS = [7000, 9000, 11000];
+
+function resetConversationKeeper() {
+  state.keeper = {
+    lastStudentVoiceAt: 0,
+    studentBurstMs: 0,
+    studentTurnText: '',
+    studentEndedAt: 0,
+    rescueCount: 0,
+    lastInputTranscriptAt: 0,
+    lastTutorAudioAt: 0,
+    tutorTurnText: '',
+    tutorTurnStartAt: 0,
+    lastTutorText: '',
+    interruptedAt: 0,
+    interruptedText: '',
+    tutorDoneAt: 0,
+    idleLevel: 0,
+    lastCueAt: 0,
+    stats: { unansweredRescues: 0, falseInterruptResumes: 0, idleNudges: 0, stuckReconnects: 0 },
+  };
+}
+
+function keeperOnTutorAudio() {
+  const k = state.keeper;
+  if (!k) return;
+  const now = Date.now();
+  if (!state.tutorTurnActive) {
+    // A new tutor turn started: the child's previous words have been answered
+    k.studentTurnText = '';
+    k.tutorTurnStartAt = now;
+  }
+  k.lastTutorAudioAt = now;
+  k.studentEndedAt = 0;
+  k.rescueCount = 0;
+  k.interruptedAt = 0;
+}
+
+function keeperOnInterrupted() {
+  const k = state.keeper;
+  if (!k) return;
+  k.interruptedAt = Date.now();
+  k.interruptedText = k.tutorTurnText.trim();
+  k.tutorTurnText = '';
+}
+
+function keeperOnTutorTurnComplete() {
+  const k = state.keeper;
+  if (!k) return;
+  if (k.tutorTurnText.trim()) k.lastTutorText = k.tutorTurnText.trim();
+  k.tutorTurnText = '';
+  k.tutorDoneAt = Date.now();
+  // A turn the tutor started on its own (not as a reply to our idle cue) is a fresh question:
+  // restart the quiet-child support ladder from the gentlest step.
+  if (!k.lastCueAt || k.tutorTurnStartAt - k.lastCueAt > 3000) k.idleLevel = 0;
+}
+
+function keeperOnStudentText(text) {
+  const k = state.keeper;
+  if (!k) return;
+  k.studentTurnText += text;
+  k.lastInputTranscriptAt = Date.now();
+  k.idleLevel = 0;
+}
+
+function keeperOnStudentVoice() {
+  const k = state.keeper;
+  if (!k) return;
+  const now = Date.now();
+  if (now - k.lastStudentVoiceAt > 1500) k.studentBurstMs = 0;
+  k.studentBurstMs += 100;
+  k.lastStudentVoiceAt = now;
+  k.idleLevel = 0;
+}
+
+function keeperOnStudentSpeechEnd() {
+  const k = state.keeper;
+  if (!k) return;
+  // Ignore tiny noise bursts (coughs, taps); real answers get checked for a reply
+  if (k.studentBurstMs >= 400 || k.studentTurnText.trim()) {
+    k.studentEndedAt = Date.now();
+  }
+}
+
+function sendKeeperCue(text) {
+  if (!state.keeper) return;
+  state.keeper.lastCueAt = Date.now();
+  sendTutorCue(text);
+}
+
+function conversationKeeperTick() {
+  const k = state.keeper;
+  if (!k || !state.inCall || state.isReconnecting || state.waitingForNetwork) return;
+  if (!state.liveClient?.isOpen() || document.hidden) return;
+  const now = Date.now();
+  const name = getStudentDisplayName();
+  const tutorBusy = isTutorBusy() || state.pendingTutorCues.length > 0;
+  const studentTalking = now - k.lastStudentVoiceAt < 900;
+  if (tutorBusy || studentTalking) return;
+
+  // 1) False interruption: tutor was cut off, but no words from the child arrived
+  if (k.interruptedAt && now - k.interruptedAt > 2500) {
+    const heardStudent = k.lastInputTranscriptAt > k.interruptedAt;
+    const tutorResumed = k.lastTutorAudioAt > k.interruptedAt;
+    const partial = k.interruptedText;
+    k.interruptedAt = 0;
+    if (!heardStudent && !tutorResumed) {
+      k.stats.falseInterruptResumes += 1;
+      k.studentEndedAt = 0;
+      sendKeeperCue(
+        `[CLASSROOM APP] Background noise cut you off, and ${name} did not actually say anything. Continue naturally from where you stopped${
+          partial ? ` (you were saying: "${partial.slice(-140)}")` : ''
+        }, then finish with your question.`
+      );
+      return;
+    }
+  }
+
+  // 2) Unanswered turn: the child finished speaking and the tutor never replied
+  if (k.studentEndedAt && k.lastTutorAudioAt < k.studentEndedAt) {
+    const waitMs = k.rescueCount === 0 ? 4500 : 6500;
+    if (now - k.studentEndedAt < waitMs) return;
+    const said = k.studentTurnText.trim();
+    if (k.rescueCount >= 2 || (!said && k.rescueCount >= 1)) {
+      // Rescues without any reply: the Live session is stuck -> resume it (keeps lesson memory)
+      k.studentEndedAt = 0;
+      k.rescueCount = 0;
+      k.stats.stuckReconnects += 1;
+      scheduleSeamlessReconnect({ code: 1000, reason: 'stuck-no-reply', proactive: true });
+      return;
+    }
+    if (!said && k.rescueCount === 0) {
+      // Speech without any recognized words: ask once, gently, to say it again
+      k.rescueCount += 1;
+      k.studentEndedAt = now;
+      k.stats.unansweredRescues += 1;
+      sendKeeperCue(
+        `[CLASSROOM APP] ${name} tried to say something, but it was too quiet or unclear to hear. Warmly ask them to say it again a little louder, and give a short sentence starter.`
+      );
+      return;
+    }
+    k.rescueCount += 1;
+    k.studentEndedAt = now;
+    k.stats.unansweredRescues += 1;
+    sendKeeperCue(
+      `[CLASSROOM APP] ${name} just said: "${said.slice(-200)}" and you have not answered yet. Respond now as their teacher: react specifically to what they said (praise or gently fix one thing), then continue the lesson with ONE question.`
+    );
+    return;
+  }
+
+  // 3) Quiet child after the tutor's question: escalating, warm support
+  if (!k.tutorDoneAt || k.idleLevel >= KEEPER_IDLE_STEPS_MS.length) return;
+  if (el.popQuizCard && !el.popQuizCard.classList.contains('hidden')) return;
+  const silentMs = now - Math.max(k.tutorDoneAt, k.lastStudentVoiceAt, k.lastCueAt);
+  if (silentMs < KEEPER_IDLE_STEPS_MS[k.idleLevel]) return;
+  const lastQ = k.lastTutorText ? ` Your last words were: "${k.lastTutorText.slice(-160)}".` : '';
+  const ladder = [
+    `[CLASSROOM APP] ${name} has been quiet for a few seconds after your question.${lastQ} Re-ask it more simply in one short sentence and offer two easy choices ("Is it ... or ...?").`,
+    `[CLASSROOM APP] ${name} is still quiet. Give a sentence starter they can finish (for example "I think ... because ..."), say it slowly, and encourage them warmly. Any answer is OK.`,
+    `[CLASSROOM APP] ${name} is still not answering. Switch to a super-easy, fun mini-question or quick game about today's lesson to get them talking again. Stay upbeat, never scold.`,
+  ];
+  k.stats.idleNudges += 1;
+  sendKeeperCue(ladder[k.idleLevel]);
+  k.idleLevel += 1;
+}
+
 async function handleGeminiToolCall(fnCall) {
   const name = fnCall.name;
   const args = fnCall.args || {};
@@ -2032,23 +2212,31 @@ async function startCall() {
       vocabRejected: false,
     };
 
+    resetConversationKeeper();
     state.liveClient = new GeminiLiveClient({
       onAudioChunk: (b64, sampleRate) => {
+        keeperOnTutorAudio();
         state.tutorTurnActive = true;
         state.audioPlayer?.enqueueBase64Pcm(b64, sampleRate);
       },
       onInterrupted: () => {
+        keeperOnInterrupted();
         state.tutorTurnActive = false;
         state.audioPlayer?.interrupt();
         finalizeActiveTurns();
       },
       onInputTranscription: (text) => {
+        keeperOnStudentText(text);
         appendOrUpdateTurn('user', text);
         state.focusGuard?.notifyStudentActivity();
       },
-      onOutputTranscription: (text) => appendOrUpdateTurn('tutor', text),
+      onOutputTranscription: (text) => {
+        state.keeper.tutorTurnText += text;
+        appendOrUpdateTurn('tutor', text);
+      },
       onTurnComplete: () => {
         state.tutorTurnActive = false;
+        keeperOnTutorTurnComplete();
         finalizeActiveTurns();
         state.focusGuard?.notifyTurnComplete();
         if (state.pendingTutorCues.length) scheduleCueFlush(450);
@@ -2120,6 +2308,7 @@ async function startCall() {
       if (!msg) return;
 
       if (msg.type === 'speechEnd') {
+        if (msg.reason !== 'tutorStarted') keeperOnStudentSpeechEnd();
         state.focusGuard?.notifyStudentVoiceEnd();
         if (msg.reason !== 'tutorStarted' && !state.isReconnecting) {
           state.liveClient?.sendAudioStreamEnd();
@@ -2156,6 +2345,7 @@ async function startCall() {
       if (msg.type === 'pcm' && msg.buffer && !state.micMuted && !state.isReconnecting) {
         if (!msg.inPause) {
           state.studentSpeakingMs += 100;
+          keeperOnStudentVoice();
           state.focusGuard?.notifyStudentActivity();
         }
         state.liveClient?.sendAudioPcmBuffer(msg.buffer);
@@ -2216,6 +2406,8 @@ async function startCall() {
     }
 
     startWaveformLoop();
+    if (state.keeperTimerId) clearInterval(state.keeperTimerId);
+    state.keeperTimerId = setInterval(conversationKeeperTick, 500);
 
     setTimeout(() => {
       if (!state.inCall) return;
@@ -2662,6 +2854,9 @@ function startClassroomFocusGuard({ studentName, tutor, topicLabel }) {
       }
     },
     onAiNudge: (promptText, type) => {
+      // Silence is handled faster and more gently by the Conversation Keeper (7s/16s/27s ladder);
+      // the Focus Guard still shows its banner and records the event for the parent report.
+      if (type === 'silence') return;
       if (state.inCall && !state.isReconnecting && state.liveClient) {
         sendTutorCue(promptText, { urgent: type === 'tab_away' });
       }
@@ -2738,6 +2933,8 @@ async function teardownCallResources() {
   if (state.videoTimerId) clearInterval(state.videoTimerId);
   if (state.callTimerId) clearInterval(state.callTimerId);
   if (state.waveRafId) cancelAnimationFrame(state.waveRafId);
+  if (state.keeperTimerId) clearInterval(state.keeperTimerId);
+  state.keeperTimerId = null;
   state.reconnectTimerId = null;
   state.stableResetTimerId = null;
   state.videoTimerId = null;
@@ -2800,6 +2997,7 @@ async function endCall() {
   const apiKey = el.apiKeyInput.value.trim();
   const lessonTargets = [...state.lessonTargets];
   const targetUsage = lessonTargets.length ? trackTargetUsage(cleanTranscript, lessonTargets) : null;
+  const keeperStats = { ...(state.keeper?.stats || {}) };
 
   await teardownCallResources();
 
@@ -2873,6 +3071,7 @@ async function endCall() {
     focusStats,
     lessonTargets,
     targetUsage,
+    keeperStats,
     transcript: cleanTranscript,
     report: reportData,
   };
