@@ -1,6 +1,6 @@
 // FluentCam Academy Pro Service Worker (Chrome & iPadOS PWA Installable)
 // - HTML/JS/CSS: Network-first (instant updates, offline fallback)
-// - Static images/icons/avatars/vendor: Cache-first (fast classroom loading)
+// - Static images/icons/avatars/vendor + AI voice models: Cache-first (fast classroom loading)
 // - Never intercepts Firebase RTDB, Gemini API, GitHub API, SSE, or WebSockets
 const VERSION = 'fc-20261124g';
 const CORE = `${VERSION}-core`;
@@ -43,7 +43,10 @@ self.addEventListener('fetch', (e) => {
   const isAsset =
     /\/(assets|icons|vendor)\//.test(url.pathname) ||
     url.hostname === 'cdn.jsdelivr.net' ||
-    url.hostname === 'fonts.gstatic.com';
+    url.hostname === 'fonts.gstatic.com' ||
+    // On-device AI voice models (Smart Turn from Hugging Face): download once, then play from cache
+    url.hostname === 'huggingface.co' ||
+    url.hostname.endsWith('.hf.co');
 
   if (isAsset) {
     e.respondWith(

@@ -470,6 +470,21 @@
               <span class="status-text">아이가 문장 중간에 잠깐 쉬더라도 설정된 시간 동안 선생님이 끊지 않고 기다립니다.</span>
             </div>
 
+            <div class="config-block">
+              <span class="config-title">🧠 아이 목소리 인식 엔진</span>
+              <div id="voiceEngineCards" class="correction-grid" role="radiogroup">
+                <button type="button" class="choice-card active" data-voice-engine="ai">
+                  <strong>AI 음성 감지 (권장)</strong>
+                  <span>Silero VAD + Smart Turn · 작은 목소리도 인식, 말이 끝나면 바로 대답하고 생각하는 동안은 기다려요</span>
+                </button>
+                <button type="button" class="choice-card" data-voice-engine="classic">
+                  <strong>기본 (소리 크기 기준)</strong>
+                  <span>예전 방식 · 위의 ‘기다리는 시간’만큼 항상 기다린 뒤 대답</span>
+                </button>
+              </div>
+              <span id="voiceEngineStatus" class="status-text">기기에서 직접 돌아가는 무료 AI 모델이에요. 처음 한 번만 약 30~60MB를 내려받고 이후에는 저장된 파일을 써요.</span>
+            </div>
+
             <div class="config-block" style="padding-top: 10px; border-top: 1px solid var(--border-hairline);">
               <div class="card-header-row" style="margin-bottom: 4px;">
                 <span class="config-title" style="margin:0;">🛡️ 수업 집중 가드 (딴짓·이탈 감지 &amp; AI 선생님 제지 · 0원)</span>
@@ -1151,7 +1166,7 @@
     <canvas id="captureCanvas" class="hidden"></canvas>
   </div>
 
-  <script type="module" src="js/app.js?v=20261129a"></script>
+  <script type="module" src="js/app.js?v=20261129b"></script>
   <script>
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
       window.addEventListener('load', () => {
