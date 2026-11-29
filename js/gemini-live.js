@@ -203,6 +203,7 @@ export class GeminiLiveClient {
     resumptionHandle = null,
     customVocabulary = [],
     nonBlockingTools = false,
+    manualActivity = false,
   }) {
     return new Promise((resolve, reject) => {
       // Cleanly close any previous socket without triggering stale close callbacks
@@ -221,6 +222,8 @@ export class GeminiLiveClient {
       this.isSetupComplete = false;
       this.activeModel = String(model || '').replace(/^models\//, '');
       this.nonBlockingTools = Boolean(nonBlockingTools);
+      this.manualActivity = Boolean(manualActivity);
+      this.activityOpen = false;
 
       const cleanKey = apiKey.trim();
       const modelPath = model.startsWith('models/') ? model : `models/${model}`;
@@ -264,15 +267,22 @@ export class GeminiLiveClient {
           systemInstruction: {
             parts: [{ text: systemInstruction }],
           },
-          realtimeInputConfig: {
-            automaticActivityDetection: {
-              startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
-              endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
-              prefixPaddingMs: 300,
-              silenceDurationMs: clampedSilenceMs,
-            },
-            activityHandling: strictNoiseGuard ? 'NO_INTERRUPTION' : 'START_OF_ACTIVITY_INTERRUPTS',
-          },
+          // AI voice engine: the on-device Silero + Smart Turn detector sends activityStart/activityEnd
+          // itself, so the server never ends the child's turn on a thinking pause.
+          realtimeInputConfig: manualActivity
+            ? {
+                automaticActivityDetection: { disabled: true },
+                activityHandling: strictNoiseGuard ? 'NO_INTERRUPTION' : 'START_OF_ACTIVITY_INTERRUPTS',
+              }
+            : {
+                automaticActivityDetection: {
+                  startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+                  endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
+                  prefixPaddingMs: 300,
+                  silenceDurationMs: clampedSilenceMs,
+                },
+                activityHandling: strictNoiseGuard ? 'NO_INTERRUPTION' : 'START_OF_ACTIVITY_INTERRUPTS',
+              },
           sessionResumption: resumptionHandle ? { handle: resumptionHandle } : {},
           // Keeps roughly the last 8-10 minutes of the lesson in the tutor's working memory
           // (24k/12k made the teacher forget corrections from a few minutes earlier).
@@ -477,7 +487,21 @@ export class GeminiLiveClient {
     );
   }
 
+  sendActivityStart() {
+    if (!this.manualActivity || !this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) return;
+    this.activityOpen = true;
+    this.ws.send(JSON.stringify({ realtimeInput: { activityStart: {} } }));
+  }
+
+  sendActivityEnd() {
+    if (!this.manualActivity || !this.activityOpen) return;
+    this.activityOpen = false;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) return;
+    this.ws.send(JSON.stringify({ realtimeInput: { activityEnd: {} } }));
+  }
+
   sendAudioStreamEnd() {
+    if (this.manualActivity) return; // turn boundaries are explicit in manual mode
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) return;
     this.ws.send(
       JSON.stringify({

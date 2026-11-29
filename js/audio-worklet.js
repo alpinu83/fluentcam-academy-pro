@@ -38,11 +38,14 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     this.hangoverChunks = 0;
     this.preSpeechRing = []; // keeps last 3 chunks (300ms) so first syllable isn't clipped
     this.wasPttTransmitting = false;
+    // AI voice engine mode: forward every 100 ms chunk to the main thread (Silero VAD decides there)
+    this.rawMode = false;
 
     this.port.onmessage = (event) => {
       const d = event.data;
       if (!d) return;
       if (typeof d.muted === 'boolean') this.muted = d.muted;
+      if (typeof d.rawMode === 'boolean') this.rawMode = d.rawMode;
       if (typeof d.pttMode === 'boolean') {
         this.pttMode = d.pttMode;
         this.gateOpen = false;
@@ -130,6 +133,14 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     }
     const rms = Math.sqrt(sumSq / int16Chunk.length);
     const zcr = zeroCrossings / int16Chunk.length; // human speech typically 0.02 .. 0.38
+
+    // AI voice engine: no loudness gate here; the main thread runs Silero VAD + Smart Turn.
+    // While muted, silence is forwarded so an in-progress turn still closes cleanly.
+    if (this.rawMode && !this.pttMode) {
+      const copy = this.muted ? new Int16Array(int16Chunk.length) : int16Chunk.slice(0);
+      this.port.postMessage({ type: 'raw', buffer: copy.buffer, rms: this.muted ? 0 : rms }, [copy.buffer]);
+      return;
+    }
 
     if (this.muted) {
       this.gateOpen = false;

@@ -23,7 +23,7 @@ import {
   saveCustomAiTextbook,
   deleteCustomAiTextbook,
 } from './textbooks.js?v=20261124d';
-import { GeminiLiveClient, PcmAudioPlayer } from './gemini-live.js?v=20261125b';
+import { GeminiLiveClient, PcmAudioPlayer } from './gemini-live.js?v=20261129b';
 import { Avatar3DController } from './avatar-3d.js';
 import { buildClassroomToolDeclarations, playRewardChime } from './classroom-tools.js';
 import { ClassroomWhiteboard } from './whiteboard.js';
@@ -54,6 +54,13 @@ import {
   FOCUS_SENSITIVITY_CONFIG,
   formatFocusElapsed,
 } from './focus-guard.js?v=20261124g';
+import {
+  loadVoiceAI,
+  waitForVoiceAI,
+  getReadyVoiceAI,
+  getVoiceAILoadError,
+  NeuralTurnTaker,
+} from './voice-ai.js?v=20261129b';
 
 const STORAGE_KEYS = {
   API_KEY: 'fluentcam_gemini_api_key',
@@ -155,6 +162,9 @@ const state = {
   enableTools: true,
   noiseSensitivity: 'medium', // 'low' | 'medium' | 'high'
   turnWaitMode: 'patient', // 'normal' (1.5s) | 'patient' (2.4s) | 'extra' (3.4s)
+  voiceEngine: 'ai', // 'ai' (Silero VAD + Smart Turn, on-device) | 'classic' (loudness gate + server VAD)
+  turnTaker: null,
+  voiceEngineLoading: false,
   focusGuardEnabled: true,
   focusGuardSensitivity: 'normal', // 'gentle' | 'normal' | 'strict'
   focusCameraAiEnabled: true,
@@ -307,6 +317,8 @@ const el = {
   avatarModePills: document.getElementById('avatarModePills'),
   noiseGateCards: document.getElementById('noiseGateCards'),
   turnWaitCards: document.getElementById('turnWaitCards'),
+  voiceEngineCards: document.getElementById('voiceEngineCards'),
+  voiceEngineStatus: document.getElementById('voiceEngineStatus'),
   focusGuardEnabledCheckbox: document.getElementById('focusGuardEnabledCheckbox'),
   focusSensitivityCards: document.getElementById('focusSensitivityCards'),
   focusCameraAiCheckbox: document.getElementById('focusCameraAiCheckbox'),
@@ -732,6 +744,7 @@ function saveSettings({ skipSync = false } = {}) {
       noiseSensitivity: state.noiseSensitivity,
       turnWaitMode: state.turnWaitMode,
       focusGuardEnabled: state.focusGuardEnabled,
+      voiceEngine: state.voiceEngine,
       focusGuardSensitivity: state.focusGuardSensitivity,
       focusCameraAiEnabled: state.focusCameraAiEnabled,
       speechMode: state.speechMode,
@@ -781,6 +794,7 @@ function restoreSettings() {
       if (typeof saved.enableTools === 'boolean') state.enableTools = saved.enableTools;
       if (['low', 'medium', 'high'].includes(saved.noiseSensitivity)) state.noiseSensitivity = saved.noiseSensitivity;
       if (['normal', 'patient', 'extra'].includes(saved.turnWaitMode)) state.turnWaitMode = saved.turnWaitMode;
+      if (['ai', 'classic'].includes(saved.voiceEngine)) state.voiceEngine = saved.voiceEngine;
       if (typeof saved.focusGuardEnabled === 'boolean') state.focusGuardEnabled = saved.focusGuardEnabled;
       if (['gentle', 'normal', 'strict'].includes(saved.focusGuardSensitivity)) {
         state.focusGuardSensitivity = saved.focusGuardSensitivity;
@@ -1339,6 +1353,10 @@ function syncParentSystemControls() {
   el.turnWaitCards?.querySelectorAll('.choice-card').forEach((c) => {
     c.classList.toggle('active', c.dataset.turnWait === state.turnWaitMode);
   });
+  el.voiceEngineCards?.querySelectorAll('.choice-card').forEach((c) => {
+    c.classList.toggle('active', c.dataset.voiceEngine === state.voiceEngine);
+  });
+  renderVoiceEngineStatus();
   if (el.focusGuardEnabledCheckbox) {
     el.focusGuardEnabledCheckbox.checked = state.focusGuardEnabled;
   }
@@ -1581,6 +1599,71 @@ function sendTutorCue(text, { urgent = false } = {}) {
   state.pendingTutorCues.push(text);
   if (state.pendingTutorCues.length > 4) state.pendingTutorCues.splice(0, state.pendingTutorCues.length - 4);
   scheduleCueFlush(urgent ? 200 : 900);
+}
+
+// ==================== AI VOICE ENGINE (Silero VAD + Smart Turn) ====================
+function updateNeuralVoiceBadge(phase) {
+  if (!el.callNoiseGateBadge || state.callPttMode) return;
+  const labels = {
+    idle: '🧠 AI 음성 감지 대기',
+    speaking: '🎤 말소리 듣는 중',
+    pause: '⏳ 생각하는 중이면 기다려요',
+    thinking: '⏳ 말이 끝났는지 확인 중',
+  };
+  el.callNoiseGateBadge.textContent = labels[phase] || labels.idle;
+  el.callNoiseGateBadge.classList.toggle('active-voice', phase === 'speaking');
+  el.callNoiseGateBadge.classList.toggle('waiting-pause', phase === 'pause' || phase === 'thinking');
+}
+
+function describeVoiceDiag() {
+  try {
+    const d = JSON.parse(localStorage.getItem('fluentcam_voice_ai_diag_v1') || 'null');
+    if (!d) return '';
+    const when = new Date(d.at).toLocaleDateString('ko-KR', { month: 'numeric', day: 'numeric' });
+    if (d.mode !== 'ai') {
+      const why = d.fallbackReason === 'ptt' ? '눌러서 말하기 모드' : d.fallbackReason === 'setting' ? '기본 방식 선택' : d.fallbackReason ? '엔진 준비 안 됨' : '';
+      return ` · 최근 수업(${when}): 기본 방식${why ? ` (${why})` : ''}`;
+    }
+    const parts = [`최근 수업(${when}): 대답 ${d.turns || 0}회`];
+    if (d.avgEndSilenceMs != null) parts.push(`말이 끝난 뒤 평균 ${(d.avgEndSilenceMs / 1000).toFixed(1)}초 만에 차례 넘김`);
+    if (d.smartIncomplete) parts.push(`생각하며 멈춘 ${d.smartIncomplete}번 기다려 줌`);
+    if (d.smartTurnAvgMs != null) parts.push(`판단 속도 평균 ${d.smartTurnAvgMs}ms`);
+    if (d.smartTurnDisabledSlow) parts.push('기기가 느려 일부 시간 기준으로 전환됨');
+    return ` · ${parts.join(' · ')}`;
+  } catch {
+    return '';
+  }
+}
+
+function renderVoiceEngineStatus() {
+  if (!el.voiceEngineStatus) return;
+  if (state.voiceEngine !== 'ai') {
+    el.voiceEngineStatus.textContent = `기본 방식 사용 중: 아이 말이 끊기면 위에서 고른 시간만큼 기다린 뒤 선생님이 대답해요.${describeVoiceDiag()}`;
+    return;
+  }
+  const eng = getReadyVoiceAI();
+  if (eng) {
+    const where = eng.stProvider === 'webgpu' ? 'WebGPU(그래픽 칩)' : eng.stProvider === 'wasm' ? 'CPU' : '없음';
+    el.voiceEngineStatus.textContent = `✅ 이 기기에서 준비 완료 · Smart Turn: ${where}, 판단 ${Math.round(eng.warmSmartTurnMs)}ms · Silero: ${eng.warmSileroMs.toFixed(1)}ms/32ms${describeVoiceDiag()}`;
+  } else if (getVoiceAILoadError()) {
+    el.voiceEngineStatus.textContent = `⚠️ AI 모델을 불러오지 못했어요 (${getVoiceAILoadError()}). 수업은 기본 방식으로 진행되고 다음에 다시 시도해요.${describeVoiceDiag()}`;
+  } else if (state.voiceEngineLoading) {
+    el.voiceEngineStatus.textContent = `⏳ AI 음성 모델을 준비하는 중이에요 (처음 한 번만 다운로드).${describeVoiceDiag()}`;
+  } else {
+    el.voiceEngineStatus.textContent = `기기에서 직접 돌아가는 무료 AI 모델이에요. 처음 한 번만 약 30~60MB를 내려받고 이후에는 저장된 파일을 써요.${describeVoiceDiag()}`;
+  }
+}
+
+function preloadVoiceEngine() {
+  if (state.voiceEngine !== 'ai' || getReadyVoiceAI() || state.voiceEngineLoading) return;
+  state.voiceEngineLoading = true;
+  renderVoiceEngineStatus();
+  loadVoiceAI()
+    .catch(() => null)
+    .finally(() => {
+      state.voiceEngineLoading = false;
+      renderVoiceEngineStatus();
+    });
 }
 
 // ==================== CONVERSATION KEEPER ====================
@@ -2155,6 +2238,7 @@ async function startCall() {
     state.audioPlayer = new PcmAudioPlayer((isSpeaking) => {
       el.tutorStageCard.classList.toggle('speaking', isSpeaking);
       state.captureWorkletNode?.port.postMessage({ tutorSpeaking: isSpeaking });
+      state.turnTaker?.setTutorSpeaking(isSpeaking);
       state.focusGuard?.notifyTutorSpeaking(isSpeaking);
       if (state.inCall) {
         el.callTutorState.textContent = isSpeaking ? '말하는 중...' : '듣고 있어요';
@@ -2191,10 +2275,26 @@ async function startCall() {
       /iPad|iPhone|iPod/i.test(navigator.userAgent || '') ||
       (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
 
+    // AI voice engine (Silero VAD + Smart Turn): use it when it is ready within a moment, otherwise this
+    // class runs in classic mode and the engine keeps loading in the background for the next class.
+    let neuralEngine = null;
+    let voiceFallbackReason = '';
+    if (state.voiceEngine === 'ai') {
+      if (state.speechMode === 'ptt') {
+        voiceFallbackReason = 'ptt';
+      } else {
+        el.callTutorState.textContent = 'AI 음성 인식 준비 중...';
+        neuralEngine = await waitForVoiceAI(getReadyVoiceAI() ? 100 : 3500);
+        if (!neuralEngine) voiceFallbackReason = getVoiceAILoadError() || 'loading';
+      }
+    }
+
     state.isReconnecting = false;
     state.reconnectAttempts = 0;
     state.pendingGoAwayRotation = false;
     state.activeCallConfig = {
+      manualActivity: Boolean(neuralEngine),
+      voiceFallbackReason,
       apiKey,
       model: liveModel,
       voiceName: tutor.voiceName,
@@ -2289,7 +2389,7 @@ async function startCall() {
     if (state.captureAudioCtx.state === 'suspended') {
       await state.captureAudioCtx.resume().catch(() => {});
     }
-    await state.captureAudioCtx.audioWorklet.addModule('./js/audio-worklet.js?v=20261124a');
+    await state.captureAudioCtx.audioWorklet.addModule('./js/audio-worklet.js?v=20261129b');
 
     const micSource = state.captureAudioCtx.createMediaStreamSource(stream);
     const workletNode = new AudioWorkletNode(state.captureAudioCtx, 'pcm16k-capture-processor');
@@ -2301,11 +2401,51 @@ async function startCall() {
       pttMode: state.callPttMode,
       pttPressed: false,
       tutorSpeaking: false,
+      rawMode: Boolean(neuralEngine),
     });
+
+    state.turnTaker = neuralEngine
+      ? new NeuralTurnTaker(neuralEngine, {
+          sensitivity: state.noiseSensitivity,
+          turnWaitMs: turnWaitCfg.ms,
+          callbacks: {
+            onSpeechStart: () => {
+              if (!state.micMuted && !state.isReconnecting) state.liveClient?.sendActivityStart();
+              state.focusGuard?.notifyStudentActivity();
+            },
+            onAudio: (int16, voiced) => {
+              if (state.micMuted || state.isReconnecting) return;
+              if (voiced) {
+                state.studentSpeakingMs += 100;
+                keeperOnStudentVoice();
+                state.focusGuard?.notifyStudentActivity();
+              }
+              state.liveClient?.sendAudioPcmBuffer(int16.buffer);
+            },
+            onTurnEnd: () => {
+              state.liveClient?.sendActivityEnd();
+              keeperOnStudentSpeechEnd();
+              state.focusGuard?.notifyStudentVoiceEnd();
+            },
+            onPhase: (phase) => updateNeuralVoiceBadge(phase),
+            onError: () => {},
+          },
+        })
+      : null;
+    if (state.turnTaker) updateNeuralVoiceBadge('idle');
 
     workletNode.port.onmessage = (event) => {
       const msg = event.data;
       if (!msg) return;
+
+      if (msg.type === 'raw') {
+        if (state.turnTaker && msg.buffer) state.turnTaker.pushChunk(new Int16Array(msg.buffer));
+        const level = Math.min(1, (msg.rms || 0) * 6.5);
+        const showRing = !state.micMuted && state.turnTaker?.speaking && level > 0.05;
+        el.callMicRing.style.opacity = showRing ? String(Math.min(0.95, level)) : '0';
+        el.callMicRing.style.transform = `scale(${0.85 + level * 0.45})`;
+        return;
+      }
 
       if (msg.type === 'speechEnd') {
         if (msg.reason !== 'tutorStarted') keeperOnStudentSpeechEnd();
@@ -2500,6 +2640,7 @@ function buildConnectArgs(cfg, model, { systemInstruction = null, resumptionHand
     resumptionHandle,
     customVocabulary: modelSupportsCustomVocabulary(model) && !cfg.vocabRejected ? cfg.customVocabulary || [] : [],
     nonBlockingTools: /extended-thinking/.test(model),
+    manualActivity: Boolean(cfg.manualActivity),
   };
 }
 
@@ -2705,6 +2846,7 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
       if (!state.inCall) return;
       cfg.model = nextModel;
       state.isReconnecting = false;
+      state.turnTaker?.reset(); // a half-finished turn from before the blip is dropped cleanly
       el.callTutorState.textContent = '듣고 있어요';
 
       // Resume AudioContexts on iPadOS if Safari suspended them during the blip
@@ -2935,6 +3077,7 @@ async function teardownCallResources() {
   if (state.waveRafId) cancelAnimationFrame(state.waveRafId);
   if (state.keeperTimerId) clearInterval(state.keeperTimerId);
   state.keeperTimerId = null;
+  state.turnTaker = null;
   state.reconnectTimerId = null;
   state.stableResetTimerId = null;
   state.videoTimerId = null;
@@ -2998,6 +3141,14 @@ async function endCall() {
   const lessonTargets = [...state.lessonTargets];
   const targetUsage = lessonTargets.length ? trackTargetUsage(cleanTranscript, lessonTargets) : null;
   const keeperStats = { ...(state.keeper?.stats || {}) };
+  const voiceStats = state.turnTaker
+    ? { mode: 'ai', ...state.turnTaker.getSummary() }
+    : { mode: 'classic', fallbackReason: state.activeCallConfig?.voiceFallbackReason || (state.voiceEngine === 'classic' ? 'setting' : '') };
+  try {
+    localStorage.setItem('fluentcam_voice_ai_diag_v1', JSON.stringify({ at: Date.now(), ...voiceStats }));
+  } catch {
+    // ignore
+  }
 
   await teardownCallResources();
 
@@ -3072,6 +3223,7 @@ async function endCall() {
     lessonTargets,
     targetUsage,
     keeperStats,
+    voiceStats,
     transcript: cleanTranscript,
     report: reportData,
   };
@@ -3818,6 +3970,21 @@ function bindEvents() {
       saveSettings();
       syncParentSystemControls();
       showToast(`잡음 차단 강도를 [${NOISE_LABELS[state.noiseSensitivity]}]로 설정했어요.`);
+    });
+  });
+
+  el.voiceEngineCards?.querySelectorAll('.choice-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      state.voiceEngine = card.dataset.voiceEngine === 'classic' ? 'classic' : 'ai';
+      saveSettings();
+      syncParentSystemControls();
+      if (state.voiceEngine === 'ai') preloadVoiceEngine();
+      showToast(
+        state.voiceEngine === 'ai'
+          ? '🧠 AI 음성 감지(Silero + Smart Turn)를 켰어요. 다음 수업부터 적용돼요.'
+          : '기본(소리 크기 기준) 방식으로 바꿨어요.',
+        3600
+      );
     });
   });
 
@@ -4872,6 +5039,13 @@ async function init() {
     } catch {
       // ignore silent sync error
     }
+  }
+
+  // Warm up the on-device AI voice engine in the background so the first class can use it
+  if (state.voiceEngine === 'ai') {
+    const kick = () => preloadVoiceEngine();
+    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(kick, { timeout: 4000 });
+    else setTimeout(kick, 2500);
   }
 
   if (fbCfg.enabled) {
