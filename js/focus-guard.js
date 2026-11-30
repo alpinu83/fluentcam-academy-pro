@@ -261,6 +261,7 @@ export class ClassroomFocusGuard {
     this.lastAiNudgeAt = 0;
     this.tickTimer = null;
     this.cameraTimer = null;
+    this.cameraInitDelayTimer = null;
 
     // Metrics for Post-Call Report & Live Parent Monitor
     this.tabAwayCount = 0;
@@ -299,8 +300,14 @@ export class ClassroomFocusGuard {
     this.tickTimer = setInterval(() => this._tickWatchdog(), 1000);
     this._emitStatus('focused', '수업 집중 중');
 
+    // Defer MediaPipe WASM + 3.8MB model load by 4.5s so opening greeting audio starts immediately
     if (this.cameraAiEnabled) {
-      this._initCameraAi();
+      this.cameraInitDelayTimer = setTimeout(() => {
+        this.cameraInitDelayTimer = null;
+        if (this.running && this.enabled && this.cameraAiEnabled) {
+          this._initCameraAi();
+        }
+      }, 4500);
     }
   }
 
@@ -314,6 +321,10 @@ export class ClassroomFocusGuard {
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
+    }
+    if (this.cameraInitDelayTimer) {
+      clearTimeout(this.cameraInitDelayTimer);
+      this.cameraInitDelayTimer = null;
     }
     if (this.cameraTimer) {
       clearInterval(this.cameraTimer);

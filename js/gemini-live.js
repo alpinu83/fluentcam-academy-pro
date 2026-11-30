@@ -26,7 +26,7 @@ function base64ToInt16Array(base64) {
  * Can attach to TalkingHead's audio graph for 3D real-time lip-sync.
  */
 export class PcmAudioPlayer {
-  constructor(onSpeakingChange) {
+  constructor(onSpeakingChange, { onAudibleAudio = null, onSilentStreamDetected = null } = {}) {
     this.ctx = null;
     this.ownsCtx = true;
     this.gainNode = null;
@@ -35,12 +35,25 @@ export class PcmAudioPlayer {
     this.nextStartTime = 0;
     this.activeSources = new Set();
     this.onSpeakingChange = onSpeakingChange;
+    this.onAudibleAudio = onAudibleAudio;
+    this.onSilentStreamDetected = onSilentStreamDetected;
     this.isSpeaking = false;
     this.totalSpeakingMs = 0;
+    this.audibleChunksCount = 0;
+    this.silentChunksStreak = 0;
+    this.silentAlertFiredForTurn = false;
+  }
+
+  resetTurnAudioStats() {
+    this.silentChunksStreak = 0;
+    this.silentAlertFiredForTurn = false;
   }
 
   async init(externalTarget = null) {
     await this.close();
+    this.audibleChunksCount = 0;
+    this.silentChunksStreak = 0;
+    this.silentAlertFiredForTurn = false;
 
     if (externalTarget && externalTarget.audioCtx && externalTarget.destinationNode) {
       this.ctx = externalTarget.audioCtx;
@@ -79,13 +92,36 @@ export class PcmAudioPlayer {
   }
 
   enqueueBase64Pcm(base64Data, sampleRate = 24000) {
-    if (!this.ctx || this.ctx.state === 'closed') return;
+    if (!this.ctx || this.ctx.state === 'closed') return false;
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
 
     const int16 = base64ToInt16Array(base64Data);
-    if (int16.length === 0) return;
+    if (int16.length === 0) return false;
+
+    // Filter Gemini 3.8 Live silent-turn bug (repeated 1-sample "AAA=" or all-zero digital silence)
+    let maxAbs = 0;
+    const step = int16.length > 256 ? 4 : 1;
+    for (let i = 0; i < int16.length; i += step) {
+      const a = Math.abs(int16[i]);
+      if (a > maxAbs) {
+        maxAbs = a;
+        if (maxAbs > 16) break;
+      }
+    }
+    if (int16.length < 8 || maxAbs <= 8) {
+      this.silentChunksStreak += 1;
+      if (this.silentChunksStreak >= 14 && !this.silentAlertFiredForTurn) {
+        this.silentAlertFiredForTurn = true;
+        this.onSilentStreamDetected?.(this.silentChunksStreak);
+      }
+      return false;
+    }
+
+    this.silentChunksStreak = 0;
+    this.audibleChunksCount += 1;
+    this.onAudibleAudio?.(this.audibleChunksCount);
 
     const float32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) {
@@ -119,6 +155,7 @@ export class PcmAudioPlayer {
     };
 
     source.start(startTime);
+    return true;
   }
 
   interrupt() {
@@ -528,12 +565,35 @@ export class GeminiLiveClient {
     );
   }
 
-  sendTextTurn(text) {
+  sendTextTurn(text, { forceTurn = false } = {}) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) return;
-    // Gemini 3.x Live: clientContent with turnComplete=true UNCONDITIONALLY interrupts the tutor's
-    // current speech, so app cues (page sync, quiz answers, focus nudges) go through realtimeInput.text.
-    // Only the legacy 2.5 native-audio model still needs clientContent turns.
-    if (!/2\.5|native-audio/.test(this.activeModel)) {
+    // CRITICAL: When automaticActivityDetection is disabled (manualActivity=true for Silero VAD + Smart Turn),
+    // Google Live API does NOT treat bare realtimeInput.text as user activity (so opening greetings & cues
+    // sit silently until the child speaks!). Likewise, opening greetings / stuck-turn rescues with forceTurn=true
+    // should use clientContent(turnComplete: true) so Gemini 3.8 Live proactive audio never skips them.
+    const isLegacy25 = /2\.5|native-audio/.test(this.activeModel);
+    const is31Flash = /3\.1-flash-live/.test(this.activeModel);
+
+    if (this.manualActivity) {
+      if (is31Flash && !forceTurn) {
+        const openedHere = !this.activityOpen;
+        if (openedHere) this.ws.send(JSON.stringify({ realtimeInput: { activityStart: {} } }));
+        this.ws.send(JSON.stringify({ realtimeInput: { text } }));
+        if (openedHere) this.ws.send(JSON.stringify({ realtimeInput: { activityEnd: {} } }));
+        return;
+      }
+      this.ws.send(
+        JSON.stringify({
+          clientContent: {
+            turns: [{ role: 'user', parts: [{ text }] }],
+            turnComplete: true,
+          },
+        })
+      );
+      return;
+    }
+
+    if (!isLegacy25 && !forceTurn) {
       this.ws.send(
         JSON.stringify({
           realtimeInput: {
@@ -543,6 +603,7 @@ export class GeminiLiveClient {
       );
       return;
     }
+
     this.ws.send(
       JSON.stringify({
         clientContent: {

@@ -23,7 +23,7 @@ import {
   saveCustomAiTextbook,
   deleteCustomAiTextbook,
 } from './textbooks.js?v=20261124d';
-import { GeminiLiveClient, PcmAudioPlayer } from './gemini-live.js?v=20261129b';
+import { GeminiLiveClient, PcmAudioPlayer } from './gemini-live.js?v=20261130a';
 import { Avatar3DController } from './avatar-3d.js';
 import { buildClassroomToolDeclarations, playRewardChime } from './classroom-tools.js';
 import { ClassroomWhiteboard } from './whiteboard.js';
@@ -53,7 +53,7 @@ import {
   ClassroomFocusGuard,
   FOCUS_SENSITIVITY_CONFIG,
   formatFocusElapsed,
-} from './focus-guard.js?v=20261124g';
+} from './focus-guard.js?v=20261130a';
 import {
   loadVoiceAI,
   waitForVoiceAI,
@@ -234,6 +234,11 @@ const state = {
   // Conversation Keeper (never let the class go silent)
   keeper: null,
   keeperTimerId: null,
+  openingRetryTimerId: null,
+  openingFailoverTimerId: null,
+  callAudibleChunks: 0,
+  turnAudibleChunks: 0,
+  lastSilentRecoveryAt: 0,
 
   // Live Classroom Metrics & Tools
   studentSpeakingMs: 0,
@@ -2234,17 +2239,38 @@ async function startCall() {
     }
     updateAvatarLayerUI();
 
-    // PCM Audio Player with Echo Guard feedback to worklet
-    state.audioPlayer = new PcmAudioPlayer((isSpeaking) => {
-      el.tutorStageCard.classList.toggle('speaking', isSpeaking);
-      state.captureWorkletNode?.port.postMessage({ tutorSpeaking: isSpeaking });
-      state.turnTaker?.setTutorSpeaking(isSpeaking);
-      state.focusGuard?.notifyTutorSpeaking(isSpeaking);
-      if (state.inCall) {
-        el.callTutorState.textContent = isSpeaking ? '말하는 중...' : '듣고 있어요';
-        if (!isSpeaking && state.pendingTutorCues.length) scheduleCueFlush(450);
+    // PCM Audio Player with Echo Guard feedback + Gemini 3.8 silent-PCM bug detection
+    state.callAudibleChunks = 0;
+    state.turnAudibleChunks = 0;
+    state.lastSilentRecoveryAt = 0;
+    state.audioPlayer = new PcmAudioPlayer(
+      (isSpeaking) => {
+        el.tutorStageCard.classList.toggle('speaking', isSpeaking);
+        state.captureWorkletNode?.port.postMessage({ tutorSpeaking: isSpeaking });
+        state.turnTaker?.setTutorSpeaking(isSpeaking);
+        state.focusGuard?.notifyTutorSpeaking(isSpeaking);
+        if (state.inCall) {
+          el.callTutorState.textContent = isSpeaking ? '말하는 중...' : '듣고 있어요';
+          if (!isSpeaking && state.pendingTutorCues.length) scheduleCueFlush(450);
+        }
+      },
+      {
+        onAudibleAudio: () => {
+          state.callAudibleChunks += 1;
+          state.turnAudibleChunks += 1;
+          clearOpeningGreetingWatchdog();
+        },
+        onSilentStreamDetected: () => {
+          const now = Date.now();
+          if (!state.inCall || state.isReconnecting || now - state.lastSilentRecoveryAt < 10000) return;
+          state.lastSilentRecoveryAt = now;
+          state.liveClient?.sendTextTurn(
+            '[Audio check] Your voice came through silent. Please say your greeting or last sentence aloud right now in 1 short sentence!',
+            { forceTurn: true }
+          );
+        },
       }
-    });
+    );
     await state.audioPlayer.init(externalAudioTarget);
 
     // Build Cross-Session Learner Memory from past reports & due FSRS phrases
@@ -2315,14 +2341,18 @@ async function startCall() {
     resetConversationKeeper();
     state.liveClient = new GeminiLiveClient({
       onAudioChunk: (b64, sampleRate) => {
-        keeperOnTutorAudio();
-        state.tutorTurnActive = true;
-        state.audioPlayer?.enqueueBase64Pcm(b64, sampleRate);
+        const audible = state.audioPlayer?.enqueueBase64Pcm(b64, sampleRate);
+        if (audible) {
+          keeperOnTutorAudio();
+          state.tutorTurnActive = true;
+        }
       },
       onInterrupted: () => {
         keeperOnInterrupted();
         state.tutorTurnActive = false;
         state.audioPlayer?.interrupt();
+        state.audioPlayer?.resetTurnAudioStats();
+        state.turnAudibleChunks = 0;
         finalizeActiveTurns();
       },
       onInputTranscription: (text) => {
@@ -2335,10 +2365,26 @@ async function startCall() {
         appendOrUpdateTurn('tutor', text);
       },
       onTurnComplete: () => {
+        const hadTutorText = Boolean(state.activeTutorTurn && state.activeTutorTurn.text.trim().length > 2);
+        const hadAudibleVoice = state.turnAudibleChunks > 0;
         state.tutorTurnActive = false;
         keeperOnTutorTurnComplete();
         finalizeActiveTurns();
+        state.audioPlayer?.resetTurnAudioStats();
+        state.turnAudibleChunks = 0;
         state.focusGuard?.notifyTurnComplete();
+
+        if (hadTutorText && !hadAudibleVoice && state.inCall && !state.isReconnecting) {
+          const now = Date.now();
+          if (now - state.lastSilentRecoveryAt >= 10000) {
+            state.lastSilentRecoveryAt = now;
+            state.liveClient?.sendTextTurn(
+              '[Audio check] Your last reply had no sound. Please speak it aloud briefly right now!',
+              { forceTurn: true }
+            );
+          }
+        }
+
         if (state.pendingTutorCues.length) scheduleCueFlush(450);
         if (state.pendingGoAwayRotation && state.inCall && !state.isReconnecting) {
           state.pendingGoAwayRotation = false;
@@ -2549,6 +2595,18 @@ async function startCall() {
     if (state.keeperTimerId) clearInterval(state.keeperTimerId);
     state.keeperTimerId = setInterval(conversationKeeperTick, 500);
 
+    if (state.audioPlayer?.ctx?.state === 'suspended') {
+      state.audioPlayer.ctx.resume().catch(() => {});
+    }
+
+    const memoryHint =
+      learnerMemory.hasHistory && learnerMemory.reviewPhrases.length > 0
+        ? ' Start with a warm welcome back and a quick 1-question warm-up before diving in!'
+        : '';
+    const openingCue = textbook
+      ? `Hi ${tutor.name}! My name is ${studentName}. I have "${textbook.title}" open to Page 1.${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE easy opening question!`
+      : `Hi ${tutor.name}! My name is ${studentName}.${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE fun question to get me speaking English!`;
+
     setTimeout(() => {
       if (!state.inCall) return;
       // Only push an initial camera frame if continuous video streaming is enabled (keeps manual-snapshot mode pure audio & immune to 1011)
@@ -2557,16 +2615,9 @@ async function startCall() {
         if (firstFrame) state.liveClient?.sendVideoFrameBase64(firstFrame);
       }
       state.avatar3d?.playGesture('handup', 2.0);
-
-      const memoryHint =
-        learnerMemory.hasHistory && learnerMemory.reviewPhrases.length > 0
-          ? ' Start with a warm welcome back and a quick 1-question warm-up before diving in!'
-          : '';
-      const openingCue = textbook
-        ? `Hi ${tutor.name}! My name is ${studentName}. I have "${textbook.title}" open to Page 1.${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE easy opening question!`
-        : `Hi ${tutor.name}! My name is ${studentName}.${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE fun question to get me speaking English!`;
-      state.liveClient?.sendTextTurn(openingCue);
-    }, 450);
+      state.liveClient?.sendTextTurn(openingCue, { forceTurn: true });
+      startOpeningGreetingWatchdog(openingCue);
+    }, 180);
   } catch (err) {
     await teardownCallResources();
     switchView('kidhome');
@@ -3053,9 +3104,67 @@ function stopClassroomFocusGuard({ clearRemote = true, keepalive = false } = {})
   }
 }
 
+function clearOpeningGreetingWatchdog() {
+  if (state.openingRetryTimerId) {
+    clearTimeout(state.openingRetryTimerId);
+    state.openingRetryTimerId = null;
+  }
+  if (state.openingFailoverTimerId) {
+    clearTimeout(state.openingFailoverTimerId);
+    state.openingFailoverTimerId = null;
+  }
+}
+
+function startOpeningGreetingWatchdog(openingCue) {
+  clearOpeningGreetingWatchdog();
+
+  // Stage 1 (5s): If zero audible audio has arrived, force-trigger a fresh greeting turn
+  state.openingRetryTimerId = setTimeout(() => {
+    state.openingRetryTimerId = null;
+    if (!state.inCall || state.isReconnecting || state.callAudibleChunks > 0) return;
+    if (state.audioPlayer?.ctx?.state === 'suspended') {
+      state.audioPlayer.ctx.resume().catch(() => {});
+    }
+    el.callTutorState.textContent = '음성 응답 확인 중...';
+    state.liveClient?.sendTextTurn(
+      'Hello! Are you ready? Please greet me aloud right now in 1 short cheerful sentence!',
+      { forceTurn: true }
+    );
+  }, 5000);
+
+  // Stage 2 (10.5s): Still silent -> immediately failover to backup Free-Tier Live model (e.g. 3.1-flash-live-preview)
+  state.openingFailoverTimerId = setTimeout(async () => {
+    state.openingFailoverTimerId = null;
+    if (!state.inCall || state.isReconnecting || state.callAudibleChunks > 0 || !state.activeCallConfig) return;
+
+    const cfg = state.activeCallConfig;
+    const candidates = getOrderedLiveModelCandidates(cfg.model);
+    const nextModel = candidates.find((m) => m !== cfg.model);
+    if (!nextModel) return;
+
+    state.isReconnecting = true;
+    el.callTutorState.textContent = '빠른 음성 서버 전환 중...';
+    showToast(`🔄 첫 인사가 지연되어 [${nextModel}] 모델로 바로 전환하고 있어요!`, 3500);
+    try {
+      await connectLiveOnce(state.liveClient, cfg, nextModel);
+      if (!state.inCall) return;
+      cfg.model = nextModel;
+      state.isReconnecting = false;
+      el.callTutorState.textContent = '인사하는 중...';
+      if (state.audioPlayer?.ctx?.state === 'suspended') {
+        state.audioPlayer.ctx.resume().catch(() => {});
+      }
+      state.liveClient.sendTextTurn(openingCue, { forceTurn: true });
+    } catch {
+      state.isReconnecting = false;
+    }
+  }, 10500);
+}
+
 async function teardownCallResources() {
   const wasInCall = state.inCall;
   state.inCall = false;
+  clearOpeningGreetingWatchdog();
   stopClassroomFocusGuard({ clearRemote: wasInCall });
   state.isReconnecting = false;
   state.pendingGoAwayRotation = false;
