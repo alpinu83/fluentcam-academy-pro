@@ -522,7 +522,11 @@ export function createAcademyPages({
           ? allBooks.filter((b) => b.gradeTag.includes('초6'))
           : allBooks;
 
-    const completedSet = new Set(filtered.map((s) => s.bookId).filter(Boolean));
+    const completedSet = new Set(
+      filtered
+        .filter((s) => s.bookId && s.completedBook !== false && (s.completedBook === true || ((s.durationSec || 0) >= 90 && (s.transcript?.length || 0) >= 4)))
+        .map((s) => s.bookId)
+    );
     const completedVisibleCount = visibleBooks.filter((b) => completedSet.has(b.id)).length;
     document.getElementById('dashCurriculumPct').textContent = `${completedVisibleCount} / ${visibleBooks.length} 완료`;
     const currEl = document.getElementById('dashCurriculumList');

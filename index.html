@@ -24,7 +24,7 @@
     }
   }
   </script>
-  <link rel="stylesheet" href="styles.css?v=20261125c" />
+  <link rel="stylesheet" href="styles.css?v=20261201a" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -858,6 +858,13 @@
               <p id="focusAlertDetail">수업에 집중해 볼까요?</p>
             </div>
 
+            <!-- In-Call Connection Paused Recovery Banner (never abruptly kicks child out of class) -->
+            <div id="reconnectPausedBanner" class="reconnect-paused-banner hidden" role="alert">
+              <strong>📡 서버 연결이 잠시 끊겼어요</strong>
+              <p id="reconnectPausedDetail">수업 내용과 교재 페이지는 그대로 보존되어 있어요. 아래 버튼을 누르면 바로 이어서 수업합니다!</p>
+              <button id="manualReconnectBtn" class="btn btn-primary btn-sm" type="button">🔄 수업 이어서 다시 연결하기</button>
+            </div>
+
             <!-- AI Tutor Live Chalkboard Overlay -->
             <div id="chalkboardBanner" class="chalkboard-banner hidden">
               <div class="chalkboard-head">
@@ -1166,7 +1173,7 @@
     <canvas id="captureCanvas" class="hidden"></canvas>
   </div>
 
-  <script type="module" src="js/app.js?v=20261130a"></script>
+  <script type="module" src="js/app.js?v=20261201a"></script>
   <script>
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
       window.addEventListener('load', () => {

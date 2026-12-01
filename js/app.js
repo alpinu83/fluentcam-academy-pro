@@ -23,12 +23,12 @@ import {
   saveCustomAiTextbook,
   deleteCustomAiTextbook,
 } from './textbooks.js?v=20261124d';
-import { GeminiLiveClient, PcmAudioPlayer } from './gemini-live.js?v=20261130a';
+import { GeminiLiveClient, PcmAudioPlayer } from './gemini-live.js?v=20261201a';
 import { Avatar3DController } from './avatar-3d.js';
 import { buildClassroomToolDeclarations, playRewardChime } from './classroom-tools.js';
 import { ClassroomWhiteboard } from './whiteboard.js';
 import { loadFsrsDeck, ingestLessonIntoFsrsDeck } from './fsrs.js';
-import { createAcademyPages } from './academy-pages.js?v=20261129a';
+import { createAcademyPages } from './academy-pages.js?v=20261201a';
 import {
   generateAiTextbook,
   generateStudyReport,
@@ -40,7 +40,7 @@ import {
   createGitHubCloudSync,
   loadGitHubSyncConfig,
   saveGitHubSyncConfig,
-} from './cloud-sync.js?v=20261124f';
+} from './cloud-sync.js?v=20261201a';
 import {
   buildFamilyShareUrl,
   cleanFamilyCode,
@@ -48,7 +48,7 @@ import {
   generateFamilyCode,
   getDeviceId,
   loadFirebaseSyncConfig,
-} from './firebase-sync.js?v=20261125c';
+} from './firebase-sync.js?v=20261201a';
 import {
   ClassroomFocusGuard,
   FOCUS_SENSITIVITY_CONFIG,
@@ -60,7 +60,7 @@ import {
   getReadyVoiceAI,
   getVoiceAILoadError,
   NeuralTurnTaker,
-} from './voice-ai.js?v=20261129b';
+} from './voice-ai.js?v=20261201a';
 
 const STORAGE_KEYS = {
   API_KEY: 'fluentcam_gemini_api_key',
@@ -117,6 +117,8 @@ const defaultProfiles = {
     customBookContent: '',
     customTopic: '',
     stars: 0,
+    bookProgress: {},
+    manualBookSelectedAt: 0,
   },
   grade6: {
     name: '초6 학생',
@@ -132,6 +134,8 @@ const defaultProfiles = {
     customBookContent: '',
     customTopic: '',
     stars: 0,
+    bookProgress: {},
+    manualBookSelectedAt: 0,
   },
 };
 
@@ -209,6 +213,10 @@ const state = {
   focusBannerTimerId: null,
   liveFocusHeartbeatId: null,
   remoteLiveFocus: null,
+  wakeLockSentinel: null,
+  reconnectPaused: false,
+  endCallConfirmUntil: 0,
+  endCallConfirmTimerId: null,
 
   // 1011 / Wi-Fi / 10-min seamless auto-reconnect state
   isReconnecting: false,
@@ -249,6 +257,7 @@ const state = {
   // Classroom active book
   activeCallTextbook: null,
   activeCallPageIdx: 0,
+  activeCallMaxPageIdx: 0,
 
   // Silent Transcript state (for post-call Study Report & FSRS)
   transcript: [],
@@ -417,6 +426,9 @@ const el = {
   focusAlertBanner: document.getElementById('focusAlertBanner'),
   focusAlertTitle: document.getElementById('focusAlertTitle'),
   focusAlertDetail: document.getElementById('focusAlertDetail'),
+  reconnectPausedBanner: document.getElementById('reconnectPausedBanner'),
+  reconnectPausedDetail: document.getElementById('reconnectPausedDetail'),
+  manualReconnectBtn: document.getElementById('manualReconnectBtn'),
   callStarCount: document.getElementById('callStarCount'),
   callStudentChip: document.getElementById('callStudentChip'),
   visionSharingBadge: document.getElementById('visionSharingBadge'),
@@ -707,6 +719,113 @@ function syncCurrentProfileFields() {
   p.customTopic = state.customTopic;
 }
 
+function isHistorySessionCompletedForBook(session) {
+  if (!session || !session.bookId) return false;
+  if (session.completedBook === false) return false;
+  if (session.completedBook === true) return true;
+  // Legacy sessions (before completedBook flag): count as completed if >=90s and >=4 turns
+  return (Number(session.durationSec) || 0) >= 90 && (session.transcript?.length || 0) >= 4;
+}
+
+function getCompletedBookIdSet(studentId, history = loadHistory()) {
+  return new Set(
+    (Array.isArray(history) ? history : [])
+      .filter((s) => s.studentId === studentId && isHistorySessionCompletedForBook(s))
+      .map((s) => s.bookId)
+  );
+}
+
+function getGradeCurriculumBooks(studentId) {
+  const all = getAllTextbooks();
+  const isG6 = studentId === 'grade6';
+  const gradeTag = isG6 ? '초6' : '초3';
+  const gradeBooks = all.filter((b) => (b.grade ? b.grade === studentId : (b.gradeTag || '').includes(gradeTag)));
+  return gradeBooks.length ? gradeBooks : all;
+}
+
+function getNextUncompletedBookId(studentId, currentBookId, completedSet = getCompletedBookIdSet(studentId)) {
+  const books = getGradeCurriculumBooks(studentId);
+  if (!books.length) return currentBookId;
+  const curIdx = books.findIndex((b) => b.id === currentBookId);
+  // 1. Prefer the next uncompleted book in order AFTER currentBookId
+  for (let i = Math.max(0, curIdx + 1); i < books.length; i++) {
+    if (!completedSet.has(books[i].id)) return books[i].id;
+  }
+  // 2. Wrap around to any earlier uncompleted book in the same grade
+  for (let i = 0; i < Math.max(0, curIdx); i++) {
+    if (!completedSet.has(books[i].id)) return books[i].id;
+  }
+  return null; // All books in this grade curriculum are completed!
+}
+
+function getSavedBookResumePageIdx(studentId, book) {
+  if (!book || !book.id || !Array.isArray(book.pages) || book.pages.length <= 1) return 0;
+  const p = state.profiles[studentId];
+  const entry = p?.bookProgress?.[book.id];
+  if (!entry) return 0;
+  const idx = Number(entry.lastPageIdx) || 0;
+  if (idx <= 0 || idx >= book.pages.length) return 0;
+  return idx;
+}
+
+function recordCurrentBookPageProgress(bookId, pageIdx, maxPageIdx = pageIdx) {
+  if (!bookId || bookId === 'custom-book') return;
+  const p = getProfile();
+  if (!p.bookProgress || typeof p.bookProgress !== 'object') p.bookProgress = {};
+  const prev = p.bookProgress[bookId] || {};
+  const nextMax = Math.max(Number(prev.maxPageIdx) || 0, Number(maxPageIdx) || 0, Number(pageIdx) || 0);
+  p.bookProgress[bookId] = {
+    lastPageIdx: Math.max(0, Number(pageIdx) || 0),
+    maxPageIdx: nextMax,
+    updatedAt: Date.now(),
+  };
+  saveSettings({ skipSync: true });
+}
+
+function clearBookPageProgress(studentId, bookId) {
+  const p = state.profiles[studentId];
+  if (p?.bookProgress && bookId && bookId in p.bookProgress) {
+    delete p.bookProgress[bookId];
+  }
+}
+
+function markManualBookSelection(bookId) {
+  const p = getProfile();
+  p.manualBookSelectedAt = Date.now();
+  clearBookPageProgress(state.activeStudentId, bookId);
+}
+
+/**
+ * If a student's currently assigned library book was ALREADY completed AFTER it was last manually chosen,
+ * automatically advance selectedBookId to the next uncompleted book so the child never repeats finished lessons!
+ */
+function maybeAutoAdvanceCompletedBooksFromHistory() {
+  const history = loadHistory();
+  if (!history.length) return false;
+  let changed = false;
+  for (const sid of ['grade3', 'grade6']) {
+    const p = state.profiles[sid];
+    if (!p || (p.bookMode || 'library') !== 'library' || !p.selectedBookId) continue;
+    const manualTs = Number(p.manualBookSelectedAt) || 0;
+    const completedForCurrent = history.find(
+      (s) =>
+        s.studentId === sid &&
+        s.bookId === p.selectedBookId &&
+        isHistorySessionCompletedForBook(s) &&
+        (Number(s.createdAt) || 0) > manualTs
+    );
+    if (!completedForCurrent) continue;
+    const completedSet = getCompletedBookIdSet(sid, history);
+    const nextId = getNextUncompletedBookId(sid, p.selectedBookId, completedSet);
+    if (nextId && nextId !== p.selectedBookId) {
+      clearBookPageProgress(sid, p.selectedBookId);
+      p.selectedBookId = nextId;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function applyActiveProfileToState() {
   const p = getProfile();
   const allBooks = getAllTextbooks();
@@ -784,11 +903,15 @@ function restoreSettings() {
             ...defaultProfiles.grade3,
             ...(saved.profiles.grade3 || {}),
             selectedBookId: migrateBook(saved.profiles.grade3?.selectedBookId, 'g3-01-magic-zoo'),
+            bookProgress: { ...(saved.profiles.grade3?.bookProgress || {}) },
+            manualBookSelectedAt: Number(saved.profiles.grade3?.manualBookSelectedAt) || 0,
           },
           grade6: {
             ...defaultProfiles.grade6,
             ...(saved.profiles.grade6 || {}),
             selectedBookId: migrateBook(saved.profiles.grade6?.selectedBookId, 'g6-01-future-school'),
+            bookProgress: { ...(saved.profiles.grade6?.bookProgress || {}) },
+            manualBookSelectedAt: Number(saved.profiles.grade6?.manualBookSelectedAt) || 0,
           },
         };
       }
@@ -823,7 +946,11 @@ function restoreSettings() {
   } catch {
     // ignore
   }
+  const advanced = maybeAutoAdvanceCompletedBooksFromHistory();
   applyActiveProfileToState();
+  if (advanced) {
+    saveSettings({ skipSync: true });
+  }
 }
 
 function setParentTab(tabName) {
@@ -944,11 +1071,14 @@ function renderKidHome() {
   const curBook = getSelectedTextbookObj();
   const curLevel = LEVELS[state.levelKey]?.shortLabel || '';
 
+  const resumeIdx = curBook && state.bookMode === 'library' ? getSavedBookResumePageIdx(state.activeStudentId, curBook) : 0;
+  const resumeTag = resumeIdx > 0 ? ` · ${resumeIdx + 1}쪽부터 이어하기` : '';
+
   el.kidLaunchTutorImg.src = curTutor.avatar;
   el.kidLaunchBadge.textContent = `${curName} · ${curLevel}`;
   el.kidLaunchTitle.textContent = `${curTutor.name} 선생님과 수업 시작하기`;
   el.kidLaunchSub.textContent = curBook
-    ? `오늘의 교재: ${curBook.title} (${curBook.titleKo || curBook.gradeTag})`
+    ? `오늘의 교재: ${curBook.title} (${curBook.titleKo || curBook.gradeTag}${resumeTag})`
     : `오늘의 수업: ${getLessonTitleLabel()}`;
   el.kidLaunchModeChip.textContent = state.avatarMode === '3d' ? '3D 실시간 립싱크 아바타' : '실사 스튜디오 화면';
   el.kidLaunchNoiseChip.textContent =
@@ -1118,11 +1248,7 @@ function renderTextbooks() {
   // Sync AI generator grade dropdown with currently edited student
   el.aiBookGradeSelect.value = state.activeStudentId === 'grade6' ? 'grade6' : 'grade3';
 
-  const completedBooks = new Set(
-    loadHistory()
-      .filter((s) => s.studentId === state.activeStudentId && s.bookId)
-      .map((s) => s.bookId)
-  );
+  const completedBooks = getCompletedBookIdSet(state.activeStudentId);
 
   if (!isCustomTab && !isFreeTalkTab) {
     const filtered = allBooks.filter((book) => {
@@ -1172,6 +1298,7 @@ function renderTextbooks() {
           if (e.target.closest('[data-preview-book]') || e.target.closest('[data-del-ai-book]')) return;
           state.bookMode = 'library';
           state.selectedBookId = card.dataset.bookId;
+          markManualBookSelection(state.selectedBookId);
           saveSettings();
           renderTextbooks();
         });
@@ -1444,6 +1571,10 @@ function renderActiveCallBookPage({ notifyTutor = false } = {}) {
   const total = book.pages.length;
   const idx = Math.max(0, Math.min(total - 1, state.activeCallPageIdx));
   state.activeCallPageIdx = idx;
+  state.activeCallMaxPageIdx = Math.max(state.activeCallMaxPageIdx || 0, idx);
+  if (state.inCall && state.bookMode === 'library' && book.id && book.id !== 'custom-book') {
+    recordCurrentBookPageProgress(book.id, idx, state.activeCallMaxPageIdx);
+  }
   const page = book.pages[idx];
 
   el.callBookStepBadge.textContent = `${book.title} · ${page.step}`;
@@ -2178,15 +2309,20 @@ async function startCall() {
     state.sessionStarsEarned = 0;
     state.sessionWhiteboardNotes = [];
     state.activeCallTextbook = textbook;
-    state.activeCallPageIdx = 0;
+    state.activeCallPageIdx =
+      textbook && state.bookMode === 'library' ? getSavedBookResumePageIdx(state.activeStudentId, textbook) : 0;
+    state.activeCallMaxPageIdx = state.activeCallPageIdx;
     state.lessonTargets = pickLessonTargets(textbook);
     state.wrapUpCueSent = false;
     state.pendingTutorCues = [];
     state.tutorTurnActive = false;
     state.waitingForNetwork = false;
     state.skipResumeHandleOnce = false;
+    state.reconnectPaused = false;
+    resetEndCallConfirm();
 
     switchView('call');
+    el.reconnectPausedBanner?.classList.add('hidden');
     el.callTutorImg.src = tutor.avatar;
     el.callTutorImg.alt = `${tutor.name} 선생님`;
     el.callTutorImg.classList.remove('hidden');
@@ -2289,7 +2425,7 @@ async function startCall() {
       speakingFocus: state.speakingFocus,
       speakingPace: state.speakingPace,
       textbook,
-      activePageIdx: 0,
+      activePageIdx: state.activeCallPageIdx,
       customTopic: state.customTopic,
       learnerMemoryBlock: learnerMemory.promptBlock,
       lessonTargets: state.lessonTargets,
@@ -2592,6 +2728,7 @@ async function startCall() {
     }
 
     startWaveformLoop();
+    acquireWakeLock();
     if (state.keeperTimerId) clearInterval(state.keeperTimerId);
     state.keeperTimerId = setInterval(conversationKeeperTick, 500);
 
@@ -2599,12 +2736,17 @@ async function startCall() {
       state.audioPlayer.ctx.resume().catch(() => {});
     }
 
+    const startPageNum = state.activeCallPageIdx + 1;
+    const resumeNote =
+      textbook && startPageNum > 1
+        ? ` We left off at Page ${startPageNum} last time—continue right from Page ${startPageNum}!`
+        : '';
     const memoryHint =
       learnerMemory.hasHistory && learnerMemory.reviewPhrases.length > 0
         ? ' Start with a warm welcome back and a quick 1-question warm-up before diving in!'
         : '';
     const openingCue = textbook
-      ? `Hi ${tutor.name}! My name is ${studentName}. I have "${textbook.title}" open to Page 1.${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE easy opening question!`
+      ? `Hi ${tutor.name}! My name is ${studentName}. I have "${textbook.title}" open to Page ${startPageNum}.${resumeNote}${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE easy opening question!`
       : `Hi ${tutor.name}! My name is ${studentName}.${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE fun question to get me speaking English!`;
 
     setTimeout(() => {
@@ -2651,11 +2793,34 @@ function isPermanentLiveError(reason = '') {
     r.includes('api key') ||
     r.includes('prepayment') ||
     r.includes('depleted') ||
-    r.includes('invalid_argument') ||
     r.includes('permission_denied') ||
     r.includes('billing') ||
+    r.includes('billi') ||
     r.includes('unauthenticated')
   );
+}
+
+async function acquireWakeLock() {
+  if (typeof navigator === 'undefined' || !navigator.wakeLock?.request) return;
+  try {
+    if (state.wakeLockSentinel && !state.wakeLockSentinel.released) return;
+    state.wakeLockSentinel = await navigator.wakeLock.request('screen');
+    state.wakeLockSentinel.addEventListener('release', () => {
+      if (state.wakeLockSentinel?.released) state.wakeLockSentinel = null;
+    });
+  } catch {
+    // Ignore if unsupported or low-power mode blocks wake lock
+  }
+}
+
+async function releaseWakeLock() {
+  if (!state.wakeLockSentinel) return;
+  try {
+    await state.wakeLockSentinel.release();
+  } catch {
+    // ignore
+  }
+  state.wakeLockSentinel = null;
 }
 
 function getOrderedLiveModelCandidates(preferredModel) {
@@ -2792,13 +2957,24 @@ async function connectLiveWithFallback({ client, cfg, preferredModel }) {
 function handleUnexpectedLiveClose({ code, reason }) {
   if (!state.inCall) return;
   if (isPermanentLiveError(reason)) {
-    showToast(`API 키 또는 권한 오류가 발생했습니다 (${code}: ${reason})`, 5000);
+    showToast(`API 키 또는 결제·권한 오류가 발생했습니다 (${code}: ${reason})`, 5500);
     endCall();
     return;
   }
   // If 1011 occurred while auto video frames were running, stop auto video immediately
   if (code === 1011 && state.videoTimerId) {
     stopVideoAutoTimer();
+  }
+  // If 1007 INVALID_ARGUMENT occurred mid-call (e.g. manualActivity / vocab mismatch), drop optional flags cleanly
+  if (code === 1007 && state.activeCallConfig) {
+    state.skipResumeHandleOnce = true;
+    state.activeCallConfig.vocabRejected = true;
+    if (state.activeCallConfig.manualActivity && state.reconnectAttempts >= 1) {
+      state.activeCallConfig.manualActivity = false;
+      state.turnTaker?.reset();
+      state.turnTaker = null;
+      state.captureWorkletNode?.port.postMessage({ rawMode: false });
+    }
   }
   scheduleSeamlessReconnect({ code, reason, proactive: false });
 }
@@ -2809,6 +2985,24 @@ function getUsableResumptionHandle(model) {
   if (client.resumptionModel && client.resumptionModel !== model) return null;
   if (Date.now() - (client.resumptionUpdatedAt || 0) > RESUMPTION_HANDLE_TTL_MS) return null;
   return client.resumptionHandle;
+}
+
+function showReconnectPausedOverlay(message) {
+  state.reconnectPaused = true;
+  el.callTutorState.textContent = '연결 일시 중단';
+  if (el.reconnectPausedDetail && message) {
+    el.reconnectPausedDetail.textContent = message;
+  }
+  el.reconnectPausedBanner?.classList.remove('hidden');
+}
+
+function triggerManualReconnect() {
+  if (!state.inCall || state.isReconnecting) return;
+  state.reconnectPaused = false;
+  state.reconnectAttempts = 0;
+  state.skipResumeHandleOnce = true;
+  el.reconnectPausedBanner?.classList.add('hidden');
+  scheduleSeamlessReconnect({ code: 1006, reason: 'manual-retry', proactive: false });
 }
 
 function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false } = {}) {
@@ -2838,18 +3032,21 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
   }
   state.waitingForNetwork = false;
 
-  const MAX_ATTEMPTS = 6;
+  const MAX_ATTEMPTS = 8;
   if (!proactive && state.reconnectAttempts >= MAX_ATTEMPTS) {
-    const modelTip =
+    // NEVER abruptly kick the child out via endCall(): pause cleanly with 1-tap reconnect button!
+    const msg =
       code === 1011
-        ? 'Google 실시간 서버(1011) 응답이 불안정합니다. 부모 관리 → 3번 탭에서 Live 모델을 변경하거나 잠시 후 다시 시도해 주세요.'
-        : `연결이 종료되었습니다 (코드 ${code}${reason ? `: ${reason}` : ''})`;
-    showToast(modelTip, 5500);
-    endCall();
+        ? 'Google 실시간 서버(1011)가 잠시 혼잡합니다. 수업 기록과 교재 페이지는 그대로 있어요 — 아래 버튼을 누르면 바로 이어서 연결됩니다!'
+        : `일시적인 연결 끊김(코드 ${code})이 이어졌습니다. 수업 기록은 그대로 보존되어 있으니 아래 버튼으로 다시 연결해 주세요!`;
+    showReconnectPausedOverlay(msg);
+    showToast('📡 자동 재연결이 일시 중단되었어요. 화면의 [다시 연결하기]를 눌러 이어서 수업하세요!', 5000);
     return;
   }
 
   state.isReconnecting = true;
+  state.reconnectPaused = false;
+  el.reconnectPausedBanner?.classList.add('hidden');
   if (!proactive) state.reconnectAttempts += 1;
   const attemptNum = state.reconnectAttempts;
 
@@ -2860,8 +3057,8 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
     showToast('🔄 연결이 잠시 흔들려 자동으로 이어서 연결하고 있어요!', 3200);
   }
 
-  // Wait ~1.5s after 1011 (immediate 0ms reconnect often gets another 1011 from Google's router)
-  const delayMs = proactive ? 250 : attemptNum === 1 ? 1200 : Math.min(6000, 1500 * attemptNum);
+  // Wait ~1.2s after drop with gentle capped backoff
+  const delayMs = proactive ? 250 : attemptNum === 1 ? 1200 : Math.min(5500, 1200 * attemptNum);
 
   if (state.reconnectTimerId) clearTimeout(state.reconnectTimerId);
   state.reconnectTimerId = setTimeout(async () => {
@@ -2873,16 +3070,16 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
 
     const cfg = state.activeCallConfig;
     const candidates = getOrderedLiveModelCandidates(cfg.model);
-    // On the 3rd+ consecutive 1011, rotate to the backup Live model
+    // Rotate to the backup Free-Tier Live model on the 2nd+ unexpected drop (any error code, not just 1011!)
     const nextModel =
-      !proactive && code === 1011 && attemptNum >= 3
-        ? candidates[(attemptNum - 2) % candidates.length]
+      !proactive && attemptNum >= 2
+        ? candidates[(attemptNum - 1) % candidates.length]
         : cfg.model;
 
-    // Session resumption keeps the tutor's full memory of the lesson. Use it for goAway rotations AND
-    // unexpected drops (Wi-Fi blips, 1006/1011). If resuming fails once, the next attempt rebuilds the
-    // context from the transcript instead.
-    const handle = state.skipResumeHandleOnce ? null : getUsableResumptionHandle(nextModel);
+    // Never reuse a potentially poisoned resumption handle after 1011, 1007, or 1008 server errors;
+    // reuse handle only for clean proactive goAway rotations and clean 1006 Wi-Fi blips.
+    const canReuseHandle = proactive || (code === 1006 && attemptNum === 1);
+    const handle = canReuseHandle && !state.skipResumeHandleOnce ? getUsableResumptionHandle(nextModel) : null;
     state.skipResumeHandleOnce = false;
     const reconnectInstruction = handle
       ? cfg.baseSystemInstruction
@@ -2897,6 +3094,8 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
       if (!state.inCall) return;
       cfg.model = nextModel;
       state.isReconnecting = false;
+      state.reconnectPaused = false;
+      el.reconnectPausedBanner?.classList.add('hidden');
       state.turnTaker?.reset(); // a half-finished turn from before the blip is dropped cleanly
       el.callTutorState.textContent = '듣고 있어요';
 
@@ -2918,7 +3117,8 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
       }
       if ((!proactive || !handle) && state.transcript.length > 0) {
         state.liveClient.sendTextTurn(
-          '[Connection restored] The connection briefly flickered and is back now. Smile warmly and continue right where we were in 1 short sentence!'
+          '[Connection restored] The connection briefly flickered and is back now. Smile warmly and continue right where we were in 1 short sentence!',
+          { forceTurn: true }
         );
       }
       if (state.pendingTutorCues.length) scheduleCueFlush(1500);
@@ -2935,12 +3135,7 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
       if (!state.inCall) return;
       if (handle) state.skipResumeHandleOnce = true;
       if (isPermanentLiveError(err?.reason || err?.message)) {
-        if (handle) {
-          // An expired/invalid resumption handle can be rejected as INVALID_ARGUMENT: retry fresh
-          scheduleSeamlessReconnect({ code: err?.code || code, reason: '', proactive });
-          return;
-        }
-        showToast(err.message || 'API 인증 오류가 발생했습니다.', 5000);
+        showToast(err.message || 'API 인증·결제 오류가 발생했습니다.', 5500);
         endCall();
         return;
       }
@@ -3161,11 +3356,44 @@ function startOpeningGreetingWatchdog(openingCue) {
   }, 10500);
 }
 
+function resetEndCallConfirm() {
+  state.endCallConfirmUntil = 0;
+  if (state.endCallConfirmTimerId) {
+    clearTimeout(state.endCallConfirmTimerId);
+    state.endCallConfirmTimerId = null;
+  }
+  el.endCallBtn?.classList.remove('confirming-end');
+  const lbl = el.endCallBtn?.querySelector('.dock-label');
+  if (lbl) lbl.textContent = '종료 & 리포트';
+}
+
+function handleEndCallButtonClick() {
+  if (!state.inCall) return;
+  const elapsedSec = Math.floor((Date.now() - state.callStartMs) / 1000);
+  // Prevent accidental 1-tap exit on iPad/tablet after class is underway (>= 15s)
+  if (elapsedSec >= 15 && !state.reconnectPaused && Date.now() > state.endCallConfirmUntil) {
+    state.endCallConfirmUntil = Date.now() + 3500;
+    el.endCallBtn?.classList.add('confirming-end');
+    const lbl = el.endCallBtn?.querySelector('.dock-label');
+    if (lbl) lbl.textContent = '한 번 더 누르면 종료';
+    showToast('수업을 끝내려면 [한 번 더 누르면 종료]를 다시 눌러 주세요 (실수 터치 방지)', 3200);
+    if (state.endCallConfirmTimerId) clearTimeout(state.endCallConfirmTimerId);
+    state.endCallConfirmTimerId = setTimeout(resetEndCallConfirm, 3600);
+    return;
+  }
+  resetEndCallConfirm();
+  endCall();
+}
+
 async function teardownCallResources() {
   const wasInCall = state.inCall;
   state.inCall = false;
+  state.reconnectPaused = false;
+  resetEndCallConfirm();
+  el.reconnectPausedBanner?.classList.add('hidden');
   clearOpeningGreetingWatchdog();
   stopClassroomFocusGuard({ clearRemote: wasInCall });
+  releaseWakeLock();
   state.isReconnecting = false;
   state.pendingGoAwayRotation = false;
   state.reconnectAttempts = 0;
@@ -3243,7 +3471,18 @@ async function endCall() {
   const studentName = getStudentDisplayName();
   const topicLabel = getLessonTitleLabel();
   const levelLabel = LEVELS[state.levelKey].label;
-  const bookId = state.activeCallTextbook?.id || null;
+  const activeBook = state.activeCallTextbook;
+  const bookId = activeBook?.id || null;
+  const isLibraryBook = Boolean(state.bookMode === 'library' && bookId && bookId !== 'custom-book');
+  const totalBookPages = activeBook?.pages?.length || 1;
+  const lastPageIdx = state.activeCallPageIdx || 0;
+  const maxPageIdx = Math.max(state.activeCallMaxPageIdx || 0, lastPageIdx);
+  // Book is considered completed if the child reached the last page (>=4 turns) OR practiced >=4 min past halfway (>=8 turns)
+  const completedBook = Boolean(
+    isLibraryBook &&
+      ((maxPageIdx >= totalBookPages - 1 && cleanTranscript.length >= 4) ||
+        (durationSec >= 240 && cleanTranscript.length >= 8 && maxPageIdx >= Math.max(1, totalBookPages - 2)))
+  );
   const starsEarned = state.sessionStarsEarned;
   const whiteboardNotes = [...state.sessionWhiteboardNotes];
   const apiKey = el.apiKeyInput.value.trim();
@@ -3260,6 +3499,12 @@ async function endCall() {
   }
 
   await teardownCallResources();
+
+  // Save mid-book progress even if call was short/aborted, so next class resumes where it stopped
+  if (isLibraryBook && !completedBook && lastPageIdx > 0) {
+    recordCurrentBookPageProgress(bookId, lastPageIdx, maxPageIdx);
+    saveSettings();
+  }
 
   if (cleanTranscript.length < 2) {
     switchView('kidhome');
@@ -3316,6 +3561,8 @@ async function endCall() {
     studentId: state.activeStudentId,
     studentName,
     bookId,
+    completedBook,
+    maxPageIdx,
     tutorId: tutor.id,
     tutorName: tutor.name,
     tutorAvatar: tutor.avatar,
@@ -3341,7 +3588,31 @@ async function endCall() {
   history.unshift(sessionRecord);
   saveHistory(history);
 
-  if (addedCards > 0) {
+  // Auto-advance curriculum to next uncompleted book when this textbook is finished!
+  let advancedToast = '';
+  if (isLibraryBook && completedBook) {
+    clearBookPageProgress(state.activeStudentId, bookId);
+    const completedSet = getCompletedBookIdSet(state.activeStudentId, history);
+    const nextBookId = getNextUncompletedBookId(state.activeStudentId, bookId, completedSet);
+    if (nextBookId && nextBookId !== state.selectedBookId) {
+      state.selectedBookId = nextBookId;
+      saveSettings();
+      const nextBook = getAllTextbooks().find((b) => b.id === nextBookId);
+      if (nextBook) {
+        advancedToast = `🎉 이번 교재 완료! 다음 수업은 [${nextBook.title}]로 자동 배정되었어요.`;
+      }
+    } else {
+      saveSettings();
+    }
+  } else if (isLibraryBook && lastPageIdx > 0) {
+    recordCurrentBookPageProgress(bookId, lastPageIdx, maxPageIdx);
+    saveSettings();
+    advancedToast = `📖 ${lastPageIdx + 1}쪽까지 저장했어요! 다음 수업 때 ${lastPageIdx + 1}쪽부터 이어서 진행됩니다.`;
+  }
+
+  if (advancedToast) {
+    showToast(advancedToast, 4600);
+  } else if (addedCards > 0) {
     showToast(`오늘 배운 표현 ${addedCards}개가 FSRS 복습장에 자동 저장되었어요!`, 3600);
   }
   renderReportView(sessionRecord);
@@ -4233,6 +4504,7 @@ function bindEvents() {
       state.bookMode = 'library';
       if (state.bookFilter === 'custom' || state.bookFilter === 'freetalk') state.bookFilter = 'all';
       state.selectedBookId = state.previewBookId;
+      markManualBookSelection(state.selectedBookId);
       saveSettings();
       renderTextbooks();
       el.bookPreviewModal.classList.add('hidden');
@@ -4247,7 +4519,8 @@ function bindEvents() {
   el.camToggleBtn.addEventListener('click', handleToggleCam);
   el.toggleAvatarViewBtn.addEventListener('click', handleToggleAvatarViewInCall);
   el.sendSnapshotBtn.addEventListener('click', handleManualSnapshot);
-  el.endCallBtn.addEventListener('click', endCall);
+  el.endCallBtn.addEventListener('click', handleEndCallButtonClick);
+  el.manualReconnectBtn?.addEventListener('click', triggerManualReconnect);
 
   el.pttHoldBtn.addEventListener('pointerdown', (e) => {
     e.preventDefault();
@@ -4449,10 +4722,22 @@ function bindEvents() {
     scheduleAllCloudPushes();
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !state.inCall) {
-      firebaseSync?.pullOnVisibilityIfStale(20000);
-      cloudSync?.pullOnVisibilityIfStale(30000);
+    if (document.visibilityState !== 'visible') return;
+    if (state.inCall) {
+      acquireWakeLock();
+      if (state.captureAudioCtx?.state === 'suspended') {
+        state.captureAudioCtx.resume().catch(() => {});
+      }
+      if (state.audioPlayer?.ctx?.state === 'suspended') {
+        state.audioPlayer.ctx.resume().catch(() => {});
+      }
+      if (!state.isReconnecting && !state.reconnectPaused && state.liveClient && !state.liveClient.isOpen()) {
+        scheduleSeamlessReconnect({ code: 1006, reason: 'tab-return-dead-socket', proactive: false });
+      }
+      return;
     }
+    firebaseSync?.pullOnVisibilityIfStale(20000);
+    cloudSync?.pullOnVisibilityIfStale(30000);
   });
 
   academyPages.bindSubpageEvents();

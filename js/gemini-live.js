@@ -479,6 +479,7 @@ export class GeminiLiveClient {
         if (this.ws !== ws) return;
         clearTimeout(setupTimeout);
         this.isSetupComplete = false;
+        this.activityOpen = false;
         const reasonStr = ev.reason || '';
         const reasonText = reasonStr ? ` (${reasonStr})` : '';
         if (!settled) {
@@ -502,9 +503,18 @@ export class GeminiLiveClient {
     });
   }
 
+  _safeSend(obj) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify(obj));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   sendToolResponses(functionResponses) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(JSON.stringify({ toolResponse: { functionResponses } }));
+    this._safeSend({ toolResponse: { functionResponses } });
   }
 
   sendAudioPcmBuffer(arrayBuffer) {
@@ -512,57 +522,51 @@ export class GeminiLiveClient {
     // Skip frame if socket buffer is severely backed up (e.g. mobile Wi-Fi stall)
     if (this.ws.bufferedAmount > 256 * 1024) return;
     const base64 = arrayBufferToBase64(arrayBuffer);
-    this.ws.send(
-      JSON.stringify({
-        realtimeInput: {
-          audio: {
-            mimeType: 'audio/pcm;rate=16000',
-            data: base64,
-          },
+    this._safeSend({
+      realtimeInput: {
+        audio: {
+          mimeType: 'audio/pcm;rate=16000',
+          data: base64,
         },
-      })
-    );
+      },
+    });
   }
 
   sendActivityStart() {
-    if (!this.manualActivity || !this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) return;
-    this.activityOpen = true;
-    this.ws.send(JSON.stringify({ realtimeInput: { activityStart: {} } }));
+    if (!this.manualActivity || this.activityOpen || !this.isSetupComplete) return;
+    if (this._safeSend({ realtimeInput: { activityStart: {} } })) {
+      this.activityOpen = true;
+    }
   }
 
   sendActivityEnd() {
     if (!this.manualActivity || !this.activityOpen) return;
     this.activityOpen = false;
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) return;
-    this.ws.send(JSON.stringify({ realtimeInput: { activityEnd: {} } }));
+    if (!this.isSetupComplete) return;
+    this._safeSend({ realtimeInput: { activityEnd: {} } });
   }
 
   sendAudioStreamEnd() {
-    if (this.manualActivity) return; // turn boundaries are explicit in manual mode
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) return;
-    this.ws.send(
-      JSON.stringify({
-        realtimeInput: {
-          audioStreamEnd: true,
-        },
-      })
-    );
+    if (this.manualActivity || !this.isSetupComplete) return; // turn boundaries are explicit in manual mode
+    this._safeSend({
+      realtimeInput: {
+        audioStreamEnd: true,
+      },
+    });
   }
 
   sendVideoFrameBase64(jpegBase64) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) return;
     // Backpressure guard: drop video frame whenever WebSocket send queue is busy (prevents iPad 1011 stalls)
     if (this.ws.bufferedAmount > 96 * 1024) return;
-    this.ws.send(
-      JSON.stringify({
-        realtimeInput: {
-          video: {
-            mimeType: 'image/jpeg',
-            data: jpegBase64,
-          },
+    this._safeSend({
+      realtimeInput: {
+        video: {
+          mimeType: 'image/jpeg',
+          data: jpegBase64,
         },
-      })
-    );
+      },
+    });
   }
 
   sendTextTurn(text, { forceTurn = false } = {}) {
@@ -577,47 +581,44 @@ export class GeminiLiveClient {
     if (this.manualActivity) {
       if (is31Flash && !forceTurn) {
         const openedHere = !this.activityOpen;
-        if (openedHere) this.ws.send(JSON.stringify({ realtimeInput: { activityStart: {} } }));
-        this.ws.send(JSON.stringify({ realtimeInput: { text } }));
-        if (openedHere) this.ws.send(JSON.stringify({ realtimeInput: { activityEnd: {} } }));
+        if (openedHere) this._safeSend({ realtimeInput: { activityStart: {} } });
+        this._safeSend({ realtimeInput: { text } });
+        if (openedHere) this._safeSend({ realtimeInput: { activityEnd: {} } });
         return;
       }
-      this.ws.send(
-        JSON.stringify({
-          clientContent: {
-            turns: [{ role: 'user', parts: [{ text }] }],
-            turnComplete: true,
-          },
-        })
-      );
-      return;
-    }
-
-    if (!isLegacy25 && !forceTurn) {
-      this.ws.send(
-        JSON.stringify({
-          realtimeInput: {
-            text,
-          },
-        })
-      );
-      return;
-    }
-
-    this.ws.send(
-      JSON.stringify({
+      this._safeSend({
         clientContent: {
           turns: [{ role: 'user', parts: [{ text }] }],
           turnComplete: true,
         },
-      })
-    );
+      });
+      return;
+    }
+
+    if (!isLegacy25 && !forceTurn) {
+      this._safeSend({
+        realtimeInput: {
+          text,
+        },
+      });
+      return;
+    }
+
+    this._safeSend({
+      clientContent: {
+        turns: [{ role: 'user', parts: [{ text }] }],
+        turnComplete: true,
+      },
+    });
   }
 
   disconnect() {
     this.closedByUser = true;
     this.isSetupComplete = false;
+    this.activityOpen = false;
     this.resumptionHandle = null;
+    this.resumptionModel = '';
+    this.resumptionUpdatedAt = 0;
     if (this.ws) {
       const ws = this.ws;
       this.ws = null;

@@ -350,7 +350,7 @@ export function mergeSettings(localSettings, localTs, cloudSettings, cloudTs) {
   const base = structuredClone(useCloud ? cloudSettings : localSettings);
   const other = useCloud ? localSettings : cloudSettings;
 
-  // Never lose earned stars from either device
+  // Never lose earned stars or per-book page progress from either device
   if (base.profiles && other.profiles) {
     for (const sid of ['grade3', 'grade6']) {
       if (base.profiles[sid] && other.profiles[sid]) {
@@ -358,6 +358,18 @@ export function mergeSettings(localSettings, localTs, cloudSettings, cloudTs) {
           Number(base.profiles[sid].stars) || 0,
           Number(other.profiles[sid].stars) || 0
         );
+        const bpBase = base.profiles[sid].bookProgress || {};
+        const bpOther = other.profiles[sid].bookProgress || {};
+        const mergedBp = { ...bpOther, ...bpBase };
+        for (const [bid, oVal] of Object.entries(bpOther)) {
+          const bVal = bpBase[bid];
+          if (!bVal || (Number(oVal?.updatedAt) || 0) > (Number(bVal?.updatedAt) || 0)) {
+            mergedBp[bid] = oVal;
+          }
+        }
+        if (Object.keys(mergedBp).length > 0) {
+          base.profiles[sid].bookProgress = mergedBp;
+        }
       }
     }
   }

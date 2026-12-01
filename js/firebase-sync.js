@@ -18,7 +18,7 @@ import {
   mergeHistory,
   mergeFsrsDeck,
   mergeAiBooks,
-} from './cloud-sync.js?v=20261124f';
+} from './cloud-sync.js?v=20261201a';
 
 export const FIREBASE_DB_URL = 'https://kidquest-family-default-rtdb.asia-southeast1.firebasedatabase.app';
 const FC_FAMILY_KEY = 'fluentcam_family_code_v1';

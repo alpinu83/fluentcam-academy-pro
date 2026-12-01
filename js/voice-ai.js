@@ -38,6 +38,11 @@ async function fetchBuffer(url) {
 async function detectWebGpu() {
   try {
     if (typeof navigator === 'undefined' || !navigator.gpu) return false;
+    // On iPadOS/iOS Safari, running fp32 WebGPU ONNX alongside 3D avatar + MediaPipe risks WebKit OOM tab reload.
+    // The quantized int8 CPU WASM model is much smaller and rock-solid on iPad.
+    const ua = navigator.userAgent || '';
+    const isIos = /iPad|iPhone|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+    if (isIos) return false;
     const adapter = await navigator.gpu.requestAdapter();
     return Boolean(adapter);
   } catch {
