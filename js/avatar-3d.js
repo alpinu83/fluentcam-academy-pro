@@ -13,7 +13,26 @@ export class Avatar3DController {
     this.ready = false;
     this.loading = false;
     this.currentUrl = null;
+    this.ownsAudioCtx = true;
     this._onVisibilityChange = null;
+  }
+
+  _pauseRenderLoop() {
+    if (!this.head) return;
+    if (this.ownsAudioCtx) {
+      try {
+        this.head.stop();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    // Never call head.stop() when sharing callAudioCtx because TalkingHead.stop() suspends audioCtx!
+    this.head.isRunning = false;
+    if (this.head._raf) {
+      cancelAnimationFrame(this.head._raf);
+      this.head._raf = null;
+    }
   }
 
   _sanitizeRigAndMorphs() {
@@ -50,7 +69,7 @@ export class Avatar3DController {
     });
   }
 
-  async init({ avatarUrl, body = 'F', mood = 'happy' }) {
+  async init({ avatarUrl, body = 'F', mood = 'happy', audioCtx = null }) {
     if (this.loading) return false;
     this.loading = true;
     this.ready = false;
@@ -69,8 +88,9 @@ export class Avatar3DController {
       }
 
       this.container.innerHTML = '';
+      this.ownsAudioCtx = !(audioCtx && audioCtx.state !== 'closed');
 
-      this.head = new TalkingHead(this.container, {
+      const headOpts = {
         ttsEndpoint: 'N/A',
         lipsyncModules: [],
         cameraView: 'upper',
@@ -79,14 +99,30 @@ export class Avatar3DController {
         cameraRotateEnable: false,
         cameraPanEnable: false,
         cameraZoomEnable: false,
-        mixerGainSpeech: 1.9,
+        mixerGainSpeech: 1.0,
         lightAmbientColor: 0xfff8f0,
         lightAmbientIntensity: 2.0,
         lightDirectColor: 0xfff4e6,
         lightDirectIntensity: 5.5,
         lightSpotColor: 0xffe4c4,
         lightSpotIntensity: 0,
-      });
+      };
+      if (!this.ownsAudioCtx) {
+        headOpts.audioCtx = audioCtx;
+      }
+
+      this.head = new TalkingHead(this.container, headOpts);
+
+      // Bypass TalkingHead's dummy dry ConvolverNode (normalize=true silently cuts speaker volume to 0.25x / -12 dB!)
+      try {
+        if (this.head.audioReverbNode) {
+          this.head.audioReverbNode.normalize = false;
+          this.head.audioReverbNode.disconnect();
+        }
+        this.head.audioSpeechGainNode?.disconnect();
+      } catch {
+        // ignore
+      }
 
       this.onStatus?.('3D 튜터 모델 불러오는 중...');
       await this.head.showAvatar(
@@ -120,8 +156,8 @@ export class Avatar3DController {
       });
       await this.headaudio.loadModel('./vendor/headaudio/model-en-mixed.bin');
 
-      // Connect TalkingHead's speech gain node to HeadAudio viseme analyzer
-      this.head.audioSpeechGainNode.connect(this.headaudio);
+      // Note: PcmAudioPlayer feeds this.headaudio via its clean normalized lipsync tap
+      // and outputs directly to audioCtx.destination (never through audioReverbNode).
 
       this.headaudio.onvalue = (key, value) => {
         if (!Number.isFinite(value)) return;
@@ -154,13 +190,13 @@ export class Avatar3DController {
         }
       };
 
-      // Pause/resume animation on tab switch so frame delta never overflows
+      // Pause/resume 3D animation on tab switch without suspending shared call audio
       this._onVisibilityChange = () => {
         if (!this.head) return;
         if (document.visibilityState === 'visible') {
           this.head.start();
         } else {
-          this.head.stop();
+          this._pauseRenderLoop();
         }
       };
       document.addEventListener('visibilitychange', this._onVisibilityChange);
@@ -180,12 +216,12 @@ export class Avatar3DController {
   }
 
   getAudioTarget() {
-    if (!this.ready || !this.head?.audioCtx || !this.head?.audioSpeechGainNode) {
+    if (!this.ready || !this.head?.audioCtx) {
       return null;
     }
     return {
       audioCtx: this.head.audioCtx,
-      destinationNode: this.head.audioSpeechGainNode,
+      lipsyncNode: this.headaudio || null,
     };
   }
 
@@ -228,7 +264,7 @@ export class Avatar3DController {
     }
     try {
       if (this.head) {
-        this.head.stop();
+        this._pauseRenderLoop();
         this.head = null;
       }
     } catch {

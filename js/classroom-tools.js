@@ -135,10 +135,14 @@ export function buildClassroomToolDeclarations() {
 /**
  * Play a warm, gentle celebratory chime when the child earns a Gold Star or gets a quiz right.
  */
-export function playRewardChime(kind = 'star') {
+export function playRewardChime(kind = 'star', sharedAudioCtx = null) {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    const ctx = new AudioCtx();
+    const ownsCtx = !(sharedAudioCtx && sharedAudioCtx.state !== 'closed');
+    const ctx = ownsCtx ? new AudioCtx() : sharedAudioCtx;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
     const now = ctx.currentTime;
     const notes = kind === 'quiz' ? [523.25, 659.25, 783.99] : [587.33, 880, 1174.66];
 
@@ -156,7 +160,9 @@ export function playRewardChime(kind = 'star') {
       osc.stop(now + i * 0.085 + 0.34);
     });
 
-    setTimeout(() => ctx.close().catch(() => {}), 800);
+    if (ownsCtx) {
+      setTimeout(() => ctx.close().catch(() => {}), 800);
+    }
   } catch {
     // AudioContext blocked or unavailable
   }

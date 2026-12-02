@@ -219,16 +219,17 @@ export async function smartTurnOnce(engine, audio16k) {
  *  onPhase(phase)             -> 'idle' | 'speaking' | 'pause' | 'thinking' (UI badge)
  */
 export class NeuralTurnTaker {
-  constructor(engine, { sensitivity = 'medium', turnWaitMs = 2400, callbacks = {} } = {}) {
+  constructor(engine, { sensitivity = 'medium', turnWaitMs = 2400, softwareEchoGuard = false, callbacks = {} } = {}) {
     this.engine = engine;
     this.vad = new SileroStream(engine);
     this.smartTurn = engine.stSession ? new SmartTurn() : null;
     this.cb = callbacks;
     this.tutorSpeaking = false;
+    this.softwareEchoGuard = Boolean(softwareEchoGuard);
     this.chain = Promise.resolve();
     this.frameBuf = new Float32Array(0);
     this.preRoll = [];
-    this.setOptions({ sensitivity, turnWaitMs });
+    this.setOptions({ sensitivity, turnWaitMs, softwareEchoGuard });
     this.stats = {
       engine: engine.stProvider ? `Silero + Smart Turn (${engine.stProvider})` : 'Silero only',
       provider: engine.stProvider || 'none',
@@ -252,8 +253,9 @@ export class NeuralTurnTaker {
     this._resetTurn();
   }
 
-  setOptions({ sensitivity, turnWaitMs }) {
+  setOptions({ sensitivity, turnWaitMs, softwareEchoGuard }) {
     if (sensitivity) this.sensitivity = sensitivity;
+    if (typeof softwareEchoGuard === 'boolean') this.softwareEchoGuard = softwareEchoGuard;
     if (Number.isFinite(turnWaitMs)) this.turnWaitMs = Math.max(1200, Math.min(4500, turnWaitMs));
     const p = {
       low: { pos: 0.45, onsetMs: 128 },
@@ -267,6 +269,10 @@ export class NeuralTurnTaker {
 
   setTutorSpeaking(isSpeaking) {
     this.tutorSpeaking = Boolean(isSpeaking);
+    if (this.tutorSpeaking && this.softwareEchoGuard) {
+      this.preRoll = [];
+      this.posRunMs = 0;
+    }
   }
 
   _resetTurn() {
@@ -328,11 +334,11 @@ export class NeuralTurnTaker {
       this.lastProb = prob;
 
       if (!this.speaking) {
-        const strictEcho = this.tutorSpeaking && this.sensitivity === 'high';
+        const strictEcho = this.tutorSpeaking && (this.softwareEchoGuard || this.sensitivity === 'high');
         const pos = this.tutorSpeaking ? Math.max(0.85, this.posThreshold) : this.posThreshold;
         const onset = this.tutorSpeaking ? Math.max(320, this.onsetMs) : this.onsetMs;
         if (!strictEcho && prob >= pos) this.posRunMs += FRAME_MS;
-        else if (prob < this.negThreshold) this.posRunMs = 0;
+        else if (strictEcho || prob < this.negThreshold) this.posRunMs = 0;
         if (this.posRunMs >= onset) {
           this.speaking = true;
           startedNow = true;

@@ -679,6 +679,9 @@ html, body {
 .pace-chip { cursor: pointer; font-family: inherit; transition: border-color 0.2s, background 0.2s; }
 .pace-chip:hover { border-color: var(--accent); background: rgba(217,119,69,0.28); }
 .pace-chip.is-slow { border-color: rgba(155,224,184,0.45); color: #b8f2cf; }
+.volume-chip { cursor: pointer; font-family: inherit; font-weight: 600; transition: border-color 0.2s, background 0.2s; }
+.volume-chip:hover { border-color: var(--accent); background: rgba(217,119,69,0.28); }
+.volume-chip.is-boosted { border-color: rgba(247,201,126,0.5); color: #fde68a; }
 .sidebar-pure-title { font-size: 0.84rem; font-weight: 700; color: var(--text-primary); padding: 4px 6px; }
 .freetalk-board-card { padding: 18px 16px; border-radius: 13px; background: var(--paper-card); border: 1px dashed var(--paper-border); color: var(--paper-ink); text-align: center; display: flex; flex-direction: column; gap: 8px; }
 .freetalk-board-card h3 { margin: 0; font-size: 1rem; color: #b45324; }

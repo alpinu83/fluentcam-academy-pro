@@ -24,7 +24,7 @@
     }
   }
   </script>
-  <link rel="stylesheet" href="styles.css?v=20261201a" />
+  <link rel="stylesheet" href="styles.css?v=20261202a" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -452,6 +452,44 @@
             </div>
 
             <div class="config-block">
+              <span class="config-title">🔊 선생님 말소리 음량 부스트 (자동 평탄화 + 찢어짐 방지 리미터)</span>
+              <div id="tutorVolumeCards" class="level-grid" role="radiogroup">
+                <button type="button" class="choice-card" data-volume="1.0">
+                  <strong>100% (표준)</strong>
+                  <span>이어폰·조용한 방 기본 음량</span>
+                </button>
+                <button type="button" class="choice-card active" data-volume="1.5">
+                  <strong>150% (크고 또렷 · 권장)</strong>
+                  <span>태블릿·노트북 스피커에 선명하게</span>
+                </button>
+                <button type="button" class="choice-card" data-volume="2.0">
+                  <strong>200% (아주 크게)</strong>
+                  <span>거실·소리가 작은 기기용 증폭</span>
+                </button>
+                <button type="button" class="choice-card" data-volume="2.5">
+                  <strong>250% (최대 부스트)</strong>
+                  <span>작은 스피커에서도 또렷하게 청취</span>
+                </button>
+              </div>
+              <span class="status-text">수업 화면 위 [🔊 150%] 버튼을 눌러 수업 중에도 즉시 조절할 수 있습니다.</span>
+            </div>
+
+            <div class="config-block">
+              <span class="config-title">🎚️ 음량 출렁임(커졌다 작아졌다) 방지 모드</span>
+              <div id="audioStabilityCards" class="correction-grid" role="radiogroup">
+                <button type="button" class="choice-card active" data-audio-stability="stable">
+                  <strong>안정 음량 모드 (권장)</strong>
+                  <span>기기 에코 자동줄임(출렁임) 차단 + 선생님 발화 중 소프트웨어 에코 보호</span>
+                </button>
+                <button type="button" class="choice-card" data-audio-stability="os_aec">
+                  <strong>기기 기본 에코 제거 (동시 말하기)</strong>
+                  <span>기기 기본 AEC 사용 (선생님 말 중간에 끼어들기 필요 시)</span>
+                </button>
+              </div>
+              <span class="status-text">아이패드·태블릿·크롬에서 마이크가 켜질 때 소리가 작아지거나 커졌다 작아졌다 하는 현상을 막아줍니다.</span>
+            </div>
+
+            <div class="config-block">
               <span class="config-title">아이 대답 기다리는 시간 (말하다 멈춰도 끊지 않고 대기)</span>
               <div id="turnWaitCards" class="correction-grid" role="radiogroup">
                 <button type="button" class="choice-card" data-turn-wait="normal">
@@ -842,6 +880,7 @@
               </div>
 
               <div class="call-meta-badges">
+                <button id="callVolumeBadge" class="meta-chip volume-chip is-boosted" type="button" title="클릭하면 선생님 말소리 크기를 조절해요 (100%~250%)">🔊 150%</button>
                 <button id="callPaceBadge" class="meta-chip pace-chip" type="button" title="클릭하면 선생님께 천천히 말해달라고 바로 요청해요">보통 속도</button>
                 <span id="callNoiseGateBadge" class="meta-chip gate-chip">잡음 차단 대기</span>
                 <span id="callFocusBadge" class="meta-chip focus-chip hidden" title="수업 집중 가드 상태 (부모 관리에서 설정)">🛡️ 집중 ON</span>
@@ -1173,7 +1212,7 @@
     <canvas id="captureCanvas" class="hidden"></canvas>
   </div>
 
-  <script type="module" src="js/app.js?v=20261201a"></script>
+  <script type="module" src="js/app.js?v=20261202a"></script>
   <script>
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
       window.addEventListener('load', () => {

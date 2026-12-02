@@ -23,9 +23,9 @@ import {
   saveCustomAiTextbook,
   deleteCustomAiTextbook,
 } from './textbooks.js?v=20261124d';
-import { GeminiLiveClient, PcmAudioPlayer } from './gemini-live.js?v=20261201a';
-import { Avatar3DController } from './avatar-3d.js';
-import { buildClassroomToolDeclarations, playRewardChime } from './classroom-tools.js';
+import { GeminiLiveClient, PcmAudioPlayer } from './gemini-live.js?v=20261202a';
+import { Avatar3DController } from './avatar-3d.js?v=20261202a';
+import { buildClassroomToolDeclarations, playRewardChime } from './classroom-tools.js?v=20261202a';
 import { ClassroomWhiteboard } from './whiteboard.js';
 import { loadFsrsDeck, ingestLessonIntoFsrsDeck } from './fsrs.js';
 import { createAcademyPages } from './academy-pages.js?v=20261201a';
@@ -53,14 +53,14 @@ import {
   ClassroomFocusGuard,
   FOCUS_SENSITIVITY_CONFIG,
   formatFocusElapsed,
-} from './focus-guard.js?v=20261130a';
+} from './focus-guard.js?v=20261202a';
 import {
   loadVoiceAI,
   waitForVoiceAI,
   getReadyVoiceAI,
   getVoiceAILoadError,
   NeuralTurnTaker,
-} from './voice-ai.js?v=20261201a';
+} from './voice-ai.js?v=20261202a';
 
 const STORAGE_KEYS = {
   API_KEY: 'fluentcam_gemini_api_key',
@@ -165,6 +165,8 @@ const state = {
   avatarMode: '3d', // '3d' | 'portrait'
   enableTools: true,
   noiseSensitivity: 'medium', // 'low' | 'medium' | 'high'
+  tutorVolumeBoost: 1.5, // 1.0 | 1.5 | 2.0 | 2.5 (smoothly leveled + brickwall limited)
+  audioStabilityMode: 'stable', // 'stable' (OS AEC off + software echo guard) | 'os_aec'
   turnWaitMode: 'patient', // 'normal' (1.5s) | 'patient' (2.4s) | 'extra' (3.4s)
   voiceEngine: 'ai', // 'ai' (Silero VAD + Smart Turn, on-device) | 'classic' (loudness gate + server VAD)
   turnTaker: null,
@@ -191,11 +193,14 @@ const state = {
   lobbyAudioCtx: null,
   lobbyMicRaf: null,
 
-  // Active call resources
+  // Active call resources (single shared AudioContext eliminates iOS/Android dual-context ducking)
   inCall: false,
   callStream: null,
+  callAudioCtx: null,
   captureAudioCtx: null,
   captureWorkletNode: null,
+  captureMicNodes: [],
+  tutorEchoHoldTimerId: null,
   liveClient: null,
   audioPlayer: null,
   avatar3d: null,
@@ -330,6 +335,8 @@ const el = {
   toggleApiKeyVisBtn: document.getElementById('toggleApiKeyVisBtn'),
   avatarModePills: document.getElementById('avatarModePills'),
   noiseGateCards: document.getElementById('noiseGateCards'),
+  tutorVolumeCards: document.getElementById('tutorVolumeCards'),
+  audioStabilityCards: document.getElementById('audioStabilityCards'),
   turnWaitCards: document.getElementById('turnWaitCards'),
   voiceEngineCards: document.getElementById('voiceEngineCards'),
   voiceEngineStatus: document.getElementById('voiceEngineStatus'),
@@ -420,6 +427,7 @@ const el = {
   callTutorImg: document.getElementById('callTutorImg'),
   callTutorName: document.getElementById('callTutorName'),
   callTutorState: document.getElementById('callTutorState'),
+  callVolumeBadge: document.getElementById('callVolumeBadge'),
   callPaceBadge: document.getElementById('callPaceBadge'),
   callNoiseGateBadge: document.getElementById('callNoiseGateBadge'),
   callFocusBadge: document.getElementById('callFocusBadge'),
@@ -866,6 +874,8 @@ function saveSettings({ skipSync = false } = {}) {
       avatarMode: state.avatarMode,
       enableTools: state.enableTools,
       noiseSensitivity: state.noiseSensitivity,
+      tutorVolumeBoost: state.tutorVolumeBoost,
+      audioStabilityMode: state.audioStabilityMode,
       turnWaitMode: state.turnWaitMode,
       focusGuardEnabled: state.focusGuardEnabled,
       voiceEngine: state.voiceEngine,
@@ -921,6 +931,12 @@ function restoreSettings() {
       if (saved.avatarMode === '3d' || saved.avatarMode === 'portrait') state.avatarMode = saved.avatarMode;
       if (typeof saved.enableTools === 'boolean') state.enableTools = saved.enableTools;
       if (['low', 'medium', 'high'].includes(saved.noiseSensitivity)) state.noiseSensitivity = saved.noiseSensitivity;
+      if ([1.0, 1.5, 2.0, 2.5].includes(Number(saved.tutorVolumeBoost))) {
+        state.tutorVolumeBoost = Number(saved.tutorVolumeBoost);
+      }
+      if (['stable', 'os_aec'].includes(saved.audioStabilityMode)) {
+        state.audioStabilityMode = saved.audioStabilityMode;
+      }
       if (['normal', 'patient', 'extra'].includes(saved.turnWaitMode)) state.turnWaitMode = saved.turnWaitMode;
       if (['ai', 'classic'].includes(saved.voiceEngine)) state.voiceEngine = saved.voiceEngine;
       if (typeof saved.focusGuardEnabled === 'boolean') state.focusGuardEnabled = saved.focusGuardEnabled;
@@ -1482,6 +1498,12 @@ function syncParentSystemControls() {
   el.noiseGateCards.querySelectorAll('.choice-card').forEach((c) => {
     c.classList.toggle('active', c.dataset.noise === state.noiseSensitivity);
   });
+  el.tutorVolumeCards?.querySelectorAll('.choice-card').forEach((c) => {
+    c.classList.toggle('active', Number(c.dataset.volume) === Number(state.tutorVolumeBoost));
+  });
+  el.audioStabilityCards?.querySelectorAll('.choice-card').forEach((c) => {
+    c.classList.toggle('active', c.dataset.audioStability === state.audioStabilityMode);
+  });
   el.turnWaitCards?.querySelectorAll('.choice-card').forEach((c) => {
     c.classList.toggle('active', c.dataset.turnWait === state.turnWaitMode);
   });
@@ -1631,7 +1653,7 @@ function triggerGoldStar(reason) {
   el.callStarCount.textContent = String(state.sessionStarsEarned);
   el.starCelebrateReason.textContent = reason || '완전한 문장으로 정말 잘했어요!';
   el.starCelebrateBanner.classList.remove('hidden');
-  playRewardChime('star');
+  playRewardChime('star', state.callAudioCtx);
   state.avatar3d?.setMood('happy');
   state.avatar3d?.playGesture('thumbup', 2.8);
 
@@ -1676,7 +1698,7 @@ function showPopQuiz({ question, options = [], correctIndex = 0, explanation = '
       el.popQuizFeedback.classList.remove('hidden');
 
       if (isRight) {
-        playRewardChime('quiz');
+        playRewardChime('quiz', state.callAudioCtx);
         state.avatar3d?.playGesture('thumbup', 2.2);
       }
 
@@ -1687,6 +1709,27 @@ function showPopQuiz({ question, options = [], correctIndex = 0, explanation = '
   });
 
   el.popQuizCard.classList.remove('hidden');
+}
+
+const VOLUME_BOOST_STEPS = [1.0, 1.5, 2.0, 2.5];
+
+function updateCallVolumeUI(boost = state.tutorVolumeBoost) {
+  const safe = VOLUME_BOOST_STEPS.includes(Number(boost)) ? Number(boost) : 1.5;
+  state.tutorVolumeBoost = safe;
+  if (el.callVolumeBadge) {
+    el.callVolumeBadge.textContent = `🔊 ${Math.round(safe * 100)}%`;
+    el.callVolumeBadge.classList.toggle('is-boosted', safe > 1.0);
+  }
+  state.audioPlayer?.setVolumeBoost(safe);
+}
+
+function handleQuickVolumeAdjust() {
+  const idx = VOLUME_BOOST_STEPS.indexOf(Number(state.tutorVolumeBoost));
+  const next = VOLUME_BOOST_STEPS[(idx + 1) % VOLUME_BOOST_STEPS.length];
+  updateCallVolumeUI(next);
+  saveSettings();
+  syncParentSystemControls();
+  showToast(`🔊 선생님 말소리 음량을 ${Math.round(next * 100)}%로 조절했어요.`, 2200);
 }
 
 function updateCallPaceUI(paceKey) {
@@ -2279,25 +2322,58 @@ async function startCall() {
   el.kidStartCallBtn.querySelector('span').textContent = '선생님 교실 연결 중...';
 
   try {
+    // 1. Stabilize iOS/iPadOS audio session route before requesting mic & creating single shared AudioContext
+    try {
+      if ('audioSession' in navigator && navigator.audioSession) {
+        navigator.audioSession.type = 'play-and-record';
+      }
+    } catch {
+      // AudioSession API not supported on this browser
+    }
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    try {
+      state.callAudioCtx = new AudioCtx({ latencyHint: 'playback' });
+    } catch {
+      state.callAudioCtx = new AudioCtx();
+    }
+    if (state.callAudioCtx.state === 'suspended') {
+      await state.callAudioCtx.resume().catch(() => {});
+    }
+
+    // 2. Stable audio mode disables OS hardware AEC/AGC pumping ("커졌다 작아졌다") and uses software echo guard
+    const useStableAudio = state.audioStabilityMode !== 'os_aec';
+    const audioConstraints = useStableAudio
+      ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      : { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+
+    const acquireMedia = async (withVideo) => {
+      const videoConstraint = withVideo
+        ? { width: { ideal: 960 }, height: { ideal: 540 }, facingMode: 'user' }
+        : false;
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: audioConstraints,
+          video: videoConstraint,
+        });
+      } catch {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: videoConstraint,
+        });
+      }
+    };
+
     let stream;
     if (state.shareCamera) {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: { width: { ideal: 960 }, height: { ideal: 540 }, facingMode: 'user' },
-        });
+        stream = await acquireMedia(true);
       } catch {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false,
-        });
+        stream = await acquireMedia(false);
         showToast('카메라를 찾을 수 없어 음성 모드로 시작합니다.');
       }
     } else {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: false,
-      });
+      stream = await acquireMedia(false);
     }
 
     state.callStream = stream;
@@ -2352,9 +2428,10 @@ async function startCall() {
     updateCamUI();
     applySubtitleMode();
     updateCallPaceUI(state.speakingPace);
+    updateCallVolumeUI(state.tutorVolumeBoost);
 
-    // 3D Lip-Sync Avatar
-    let externalAudioTarget = null;
+    // 3D Lip-Sync Avatar (shares single callAudioCtx & bypasses TalkingHead's attenuating ConvolverNode)
+    let lipsyncNode = null;
     state.using3dInCall = false;
     if (state.avatarMode === '3d') {
       el.avatar3dStatusBadge.classList.remove('hidden');
@@ -2366,24 +2443,42 @@ async function startCall() {
         avatarUrl: tutor.avatar3d,
         body: tutor.body3d,
         mood: 'happy',
+        audioCtx: state.callAudioCtx,
       });
       el.avatar3dStatusBadge.classList.add('hidden');
       if (ok) {
         state.using3dInCall = true;
-        externalAudioTarget = state.avatar3d.getAudioTarget();
+        lipsyncNode = state.avatar3d.getAudioTarget()?.lipsyncNode || null;
       }
     }
     updateAvatarLayerUI();
 
-    // PCM Audio Player with Echo Guard feedback + Gemini 3.8 silent-PCM bug detection
+    // PCM Audio Player with Broadcast Voice Leveler, Peak Limiter, Volume Boost & 380ms Post-Speech Echo Hold
     state.callAudibleChunks = 0;
     state.turnAudibleChunks = 0;
     state.lastSilentRecoveryAt = 0;
+    const setMicTutorSpeakingFlag = (speakingFlag) => {
+      state.captureWorkletNode?.port.postMessage({ tutorSpeaking: speakingFlag });
+      state.turnTaker?.setTutorSpeaking(speakingFlag);
+    };
     state.audioPlayer = new PcmAudioPlayer(
       (isSpeaking) => {
         el.tutorStageCard.classList.toggle('speaking', isSpeaking);
-        state.captureWorkletNode?.port.postMessage({ tutorSpeaking: isSpeaking });
-        state.turnTaker?.setTutorSpeaking(isSpeaking);
+        if (state.tutorEchoHoldTimerId) {
+          clearTimeout(state.tutorEchoHoldTimerId);
+          state.tutorEchoHoldTimerId = null;
+        }
+        if (isSpeaking) {
+          setMicTutorSpeakingFlag(true);
+        } else if (useStableAudio) {
+          // Keep mic echo guard held 380ms after teacher finishes so room reverb never leaks back
+          state.tutorEchoHoldTimerId = setTimeout(() => {
+            state.tutorEchoHoldTimerId = null;
+            if (!state.audioPlayer?.isSpeaking) setMicTutorSpeakingFlag(false);
+          }, 380);
+        } else {
+          setMicTutorSpeakingFlag(false);
+        }
         state.focusGuard?.notifyTutorSpeaking(isSpeaking);
         if (state.inCall) {
           el.callTutorState.textContent = isSpeaking ? '말하는 중...' : '듣고 있어요';
@@ -2391,6 +2486,7 @@ async function startCall() {
         }
       },
       {
+        volumeBoost: state.tutorVolumeBoost,
         onAudibleAudio: () => {
           state.callAudibleChunks += 1;
           state.turnAudibleChunks += 1;
@@ -2407,7 +2503,11 @@ async function startCall() {
         },
       }
     );
-    await state.audioPlayer.init(externalAudioTarget);
+    await state.audioPlayer.init({
+      audioCtx: state.callAudioCtx,
+      lipsyncNode,
+      volumeBoost: state.tutorVolumeBoost,
+    });
 
     // Build Cross-Session Learner Memory from past reports & due FSRS phrases
     const learnerMemory = buildLearnerMemory({
@@ -2462,7 +2562,7 @@ async function startCall() {
       voiceName: tutor.voiceName,
       baseSystemInstruction: systemInstruction,
       tools: state.enableTools ? buildClassroomToolDeclarations() : [],
-      strictNoiseGuard: state.noiseSensitivity === 'high',
+      strictNoiseGuard: state.noiseSensitivity === 'high' || useStableAudio,
       silenceDurationMs: turnWaitCfg.ms,
       isIpadOrIos,
       customVocabulary: buildTranscriptionVocabulary({
@@ -2565,17 +2665,17 @@ async function startCall() {
       showToast(`안정적인 연결을 위해 [${connectedModel}] 모델로 자동 전환했어요.`, 3600);
     }
 
-    // Smart Noise-Gate AudioWorklet (with patient mid-sentence pause hold)
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    state.captureAudioCtx = new AudioCtx();
+    // Smart Noise-Gate AudioWorklet on the SAME shared callAudioCtx (prevents iOS/Android dual-context ducking)
+    state.captureAudioCtx = state.callAudioCtx;
     if (state.captureAudioCtx.state === 'suspended') {
       await state.captureAudioCtx.resume().catch(() => {});
     }
-    await state.captureAudioCtx.audioWorklet.addModule('./js/audio-worklet.js?v=20261129b');
+    await state.captureAudioCtx.audioWorklet.addModule('./js/audio-worklet.js?v=20261202a');
 
     const micSource = state.captureAudioCtx.createMediaStreamSource(stream);
     const workletNode = new AudioWorkletNode(state.captureAudioCtx, 'pcm16k-capture-processor');
     state.captureWorkletNode = workletNode;
+    state.captureMicNodes = [micSource];
 
     workletNode.port.postMessage({
       sensitivity: state.noiseSensitivity,
@@ -2583,6 +2683,7 @@ async function startCall() {
       pttMode: state.callPttMode,
       pttPressed: false,
       tutorSpeaking: false,
+      softwareEchoGuard: useStableAudio,
       rawMode: Boolean(neuralEngine),
     });
 
@@ -2590,6 +2691,7 @@ async function startCall() {
       ? new NeuralTurnTaker(neuralEngine, {
           sensitivity: state.noiseSensitivity,
           turnWaitMs: turnWaitCfg.ms,
+          softwareEchoGuard: useStableAudio,
           callbacks: {
             onSpeechStart: () => {
               if (!state.micMuted && !state.isReconnecting) state.liveClient?.sendActivityStart();
@@ -2676,7 +2778,28 @@ async function startCall() {
 
     const silentGain = state.captureAudioCtx.createGain();
     silentGain.gain.value = 0;
-    micSource.connect(workletNode);
+    if (useStableAudio) {
+      // Gentle WebAudio mic preamp keeps child's voice clear without OS AGC/AEC speaker ducking
+      const micHighpass = state.captureAudioCtx.createBiquadFilter();
+      micHighpass.type = 'highpass';
+      micHighpass.frequency.value = 100;
+      const micPreamp = state.captureAudioCtx.createGain();
+      micPreamp.gain.value = 1.6;
+      const micCompressor = state.captureAudioCtx.createDynamicsCompressor();
+      micCompressor.threshold.value = -24;
+      micCompressor.knee.value = 16;
+      micCompressor.ratio.value = 3.0;
+      micCompressor.attack.value = 0.008;
+      micCompressor.release.value = 0.15;
+      micSource.connect(micHighpass);
+      micHighpass.connect(micPreamp);
+      micPreamp.connect(micCompressor);
+      micCompressor.connect(workletNode);
+      state.captureMicNodes.push(micHighpass, micPreamp, micCompressor, silentGain);
+    } else {
+      micSource.connect(workletNode);
+      state.captureMicNodes.push(silentGain);
+    }
     workletNode.connect(silentGain);
     silentGain.connect(state.captureAudioCtx.destination);
 
@@ -3221,6 +3344,7 @@ function startClassroomFocusGuard({ studentName, tutor, topicLabel }) {
     cameraAiEnabled: state.focusCameraAiEnabled,
     studentName,
     getVideoEl: () => el.callUserVideo,
+    getAudioCtx: () => state.callAudioCtx,
     isCamEnabled: () => state.camEnabled,
     isCallActive: () => state.inCall,
     isReconnecting: () => state.isReconnecting,
@@ -3413,7 +3537,9 @@ async function teardownCallResources() {
   if (state.callTimerId) clearInterval(state.callTimerId);
   if (state.waveRafId) cancelAnimationFrame(state.waveRafId);
   if (state.keeperTimerId) clearInterval(state.keeperTimerId);
+  if (state.tutorEchoHoldTimerId) clearTimeout(state.tutorEchoHoldTimerId);
   state.keeperTimerId = null;
+  state.tutorEchoHoldTimerId = null;
   state.turnTaker = null;
   state.reconnectTimerId = null;
   state.stableResetTimerId = null;
@@ -3425,6 +3551,16 @@ async function teardownCallResources() {
     state.liveClient.disconnect();
     state.liveClient = null;
   }
+  if (Array.isArray(state.captureMicNodes)) {
+    for (const node of state.captureMicNodes) {
+      try {
+        node?.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    state.captureMicNodes = [];
+  }
   if (state.captureWorkletNode) {
     try {
       state.captureWorkletNode.disconnect();
@@ -3433,10 +3569,6 @@ async function teardownCallResources() {
     }
     state.captureWorkletNode = null;
   }
-  if (state.captureAudioCtx) {
-    await state.captureAudioCtx.close().catch(() => {});
-    state.captureAudioCtx = null;
-  }
   if (state.audioPlayer) {
     await state.audioPlayer.close();
     state.audioPlayer = null;
@@ -3444,6 +3576,14 @@ async function teardownCallResources() {
   if (state.avatar3d) {
     await state.avatar3d.dispose();
     state.avatar3d = null;
+  }
+  if (state.captureAudioCtx && state.captureAudioCtx !== state.callAudioCtx) {
+    await state.captureAudioCtx.close().catch(() => {});
+  }
+  state.captureAudioCtx = null;
+  if (state.callAudioCtx) {
+    await state.callAudioCtx.close().catch(() => {});
+    state.callAudioCtx = null;
   }
   if (state.callStream) {
     state.callStream.getTracks().forEach((t) => t.stop());
@@ -4353,6 +4493,31 @@ function bindEvents() {
     });
   });
 
+  el.tutorVolumeCards?.querySelectorAll('.choice-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      const nextVol = Number(card.dataset.volume);
+      if (!VOLUME_BOOST_STEPS.includes(nextVol)) return;
+      updateCallVolumeUI(nextVol);
+      saveSettings();
+      syncParentSystemControls();
+      showToast(`🔊 선생님 말소리 음량을 [${Math.round(nextVol * 100)}%]로 설정했어요.`);
+    });
+  });
+
+  el.audioStabilityCards?.querySelectorAll('.choice-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      state.audioStabilityMode = card.dataset.audioStability === 'os_aec' ? 'os_aec' : 'stable';
+      saveSettings();
+      syncParentSystemControls();
+      showToast(
+        state.audioStabilityMode === 'stable'
+          ? '🎚️ 안정 음량 모드를 켰어요 (기기 에코 자동줄임·출렁임 차단 · 다음 수업부터 적용)'
+          : '기기 기본 에코 제거(동시 말하기) 모드로 바꿨어요. 다음 수업부터 적용돼요.',
+        3400
+      );
+    });
+  });
+
   el.voiceEngineCards?.querySelectorAll('.choice-card').forEach((card) => {
     card.addEventListener('click', () => {
       state.voiceEngine = card.dataset.voiceEngine === 'classic' ? 'classic' : 'ai';
@@ -4513,6 +4678,7 @@ function bindEvents() {
   });
 
   // In-Call Controls + Push-to-Talk (Mouse / Touch / Spacebar)
+  el.callVolumeBadge?.addEventListener('click', handleQuickVolumeAdjust);
   el.callPaceBadge.addEventListener('click', handleQuickPaceAdjust);
   el.micToggleBtn.addEventListener('click', handleToggleMic);
   el.togglePttModeBtn.addEventListener('click', handleTogglePttMode);

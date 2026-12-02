@@ -21,22 +21,92 @@ function base64ToInt16Array(base64) {
   return new Int16Array(bytes.buffer);
 }
 
+const LEVELER_TARGET_RMS = 0.2; // ~ -14 dBFS clear broadcast speech
+const LEVELER_SPEECH_FLOOR = 0.012; // ~ -38 dBFS: ignore breaths/silence so gain never pumps
+const LEVELER_MIN_GAIN = 0.65;
+const LEVELER_MAX_GAIN = 2.8;
+const LEVELER_ATTACK_TAU_S = 0.14; // quickly tame sudden loud bursts
+const LEVELER_RELEASE_TAU_S = 0.42; // smoothly lift quiet passages without pumping
+const SOFT_CLIP_KNEE = 0.88;
+const SOFT_CLIP_HEADROOM = 0.11;
+
 /**
- * Smooth, interruptible 24kHz PCM player with AnalyserNode.
- * Can attach to TalkingHead's audio graph for 3D real-time lip-sync.
+ * Voice-activity-gated smooth RMS leveler for 16-bit PCM speech chunks.
+ * Smoothly normalizes quiet and loud Gemini Live passages to a consistent level
+ * with sample-by-sample gain ramping and soft-knee saturation (zero clicks/clipping).
+ */
+export function levelPcmChunk(int16, levelerState, sampleRate = 24000, isFreshStart = false) {
+  const len = int16.length;
+  const float32 = new Float32Array(len);
+  let sumSq = 0;
+
+  for (let i = 0; i < len; i++) {
+    const s = int16[i] / 32768;
+    float32[i] = s;
+    sumSq += s * s;
+  }
+
+  const chunkRms = len > 0 ? Math.sqrt(sumSq / len) : 0;
+  const prevGain = Number.isFinite(levelerState.gain) ? levelerState.gain : 1.25;
+  let nextGain = prevGain;
+
+  if (chunkRms >= LEVELER_SPEECH_FLOOR) {
+    const desired = Math.max(
+      LEVELER_MIN_GAIN,
+      Math.min(LEVELER_MAX_GAIN, LEVELER_TARGET_RMS / chunkRms)
+    );
+    const dt = len / Math.max(8000, sampleRate);
+    const tau = desired < prevGain ? LEVELER_ATTACK_TAU_S : LEVELER_RELEASE_TAU_S;
+    const alpha = 1 - Math.exp(-dt / tau);
+    nextGain = prevGain + (desired - prevGain) * alpha;
+    levelerState.gain = nextGain;
+  }
+
+  const invLen = len > 1 ? 1 / (len - 1) : 0;
+  const fadeSamples = isFreshStart ? Math.min(len, Math.round(sampleRate * 0.003)) : 0;
+
+  for (let i = 0; i < len; i++) {
+    const g = prevGain + (nextGain - prevGain) * (i * invLen);
+    let y = float32[i] * g;
+    if (fadeSamples > 0 && i < fadeSamples) {
+      y *= i / fadeSamples;
+    }
+    const ay = Math.abs(y);
+    if (ay > SOFT_CLIP_KNEE) {
+      y = Math.sign(y) * (SOFT_CLIP_KNEE + SOFT_CLIP_HEADROOM * Math.tanh((ay - SOFT_CLIP_KNEE) / SOFT_CLIP_HEADROOM));
+    }
+    float32[i] = y;
+  }
+
+  return { float32, chunkRms, prevGain, nextGain };
+}
+
+/**
+ * Smooth, interruptible 24kHz PCM player with Broadcast Voice Leveler,
+ * DynamicsCompressor + Peak Limiter, user volume boost, and clean 3D lip-sync tap.
  */
 export class PcmAudioPlayer {
-  constructor(onSpeakingChange, { onAudibleAudio = null, onSilentStreamDetected = null } = {}) {
+  constructor(
+    onSpeakingChange,
+    { onAudibleAudio = null, onSilentStreamDetected = null, volumeBoost = 1.5 } = {}
+  ) {
     this.ctx = null;
     this.ownsCtx = true;
-    this.gainNode = null;
+    this.inputNode = null;
+    this.highpassNode = null;
+    this.voiceCompressor = null;
     this.analyser = null;
+    this.gainNode = null;
+    this.peakLimiter = null;
+    this.lipsyncNode = null;
     this.freqData = null;
     this.nextStartTime = 0;
     this.activeSources = new Set();
     this.onSpeakingChange = onSpeakingChange;
     this.onAudibleAudio = onAudibleAudio;
     this.onSilentStreamDetected = onSilentStreamDetected;
+    this.volumeBoost = Math.max(0.8, Math.min(2.6, Number(volumeBoost) || 1.5));
+    this.levelerState = { gain: 1.3 };
     this.isSpeaking = false;
     this.totalSpeakingMs = 0;
     this.audibleChunksCount = 0;
@@ -49,40 +119,101 @@ export class PcmAudioPlayer {
     this.silentAlertFiredForTurn = false;
   }
 
+  setVolumeBoost(multiplier = 1.5) {
+    const safe = Math.max(0.8, Math.min(2.6, Number(multiplier) || 1.5));
+    this.volumeBoost = safe;
+    if (this.gainNode && this.ctx && this.ctx.state !== 'closed') {
+      try {
+        this.gainNode.gain.setTargetAtTime(safe, this.ctx.currentTime, 0.025);
+      } catch {
+        this.gainNode.gain.value = safe;
+      }
+    }
+    return safe;
+  }
+
+  setLipsyncNode(node = null) {
+    if (this.lipsyncNode && this.voiceCompressor) {
+      try {
+        this.voiceCompressor.disconnect(this.lipsyncNode);
+      } catch {
+        // ignore
+      }
+    }
+    this.lipsyncNode = node || null;
+    if (this.lipsyncNode && this.voiceCompressor) {
+      try {
+        this.voiceCompressor.connect(this.lipsyncNode);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   async init(externalTarget = null) {
     await this.close();
     this.audibleChunksCount = 0;
     this.silentChunksStreak = 0;
     this.silentAlertFiredForTurn = false;
+    this.levelerState = { gain: 1.3 };
 
-    if (externalTarget && externalTarget.audioCtx && externalTarget.destinationNode) {
+    if (externalTarget && typeof externalTarget.volumeBoost === 'number') {
+      this.volumeBoost = Math.max(0.8, Math.min(2.6, externalTarget.volumeBoost));
+    }
+
+    if (externalTarget && externalTarget.audioCtx && externalTarget.audioCtx.state !== 'closed') {
       this.ctx = externalTarget.audioCtx;
       this.ownsCtx = false;
-      this.gainNode = this.ctx.createGain();
-      this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 128;
-      this.analyser.smoothingTimeConstant = 0.72;
-      this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
-
-      this.gainNode.connect(this.analyser);
-      this.analyser.connect(externalTarget.destinationNode);
     } else {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       try {
-        this.ctx = new AudioCtx({ sampleRate: 24000 });
+        this.ctx = new AudioCtx({ latencyHint: 'playback' });
       } catch {
-        // iPadOS / older Safari may reject custom sampleRate; createBuffer(1, len, 24000) resamples cleanly
         this.ctx = new AudioCtx();
       }
       this.ownsCtx = true;
-      this.gainNode = this.ctx.createGain();
-      this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 128;
-      this.analyser.smoothingTimeConstant = 0.72;
-      this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
+    }
 
-      this.gainNode.connect(this.analyser);
-      this.analyser.connect(this.ctx.destination);
+    // Studio Broadcast Voice Chain:
+    // source -> highpass(85Hz) -> voiceCompressor -> [lipsyncNode] + [analyser -> masterGain -> peakLimiter -> destination]
+    this.highpassNode = this.ctx.createBiquadFilter();
+    this.highpassNode.type = 'highpass';
+    this.highpassNode.frequency.value = 85;
+    this.highpassNode.Q.value = 0.707;
+    this.inputNode = this.highpassNode;
+
+    this.voiceCompressor = this.ctx.createDynamicsCompressor();
+    this.voiceCompressor.threshold.value = -20;
+    this.voiceCompressor.knee.value = 14;
+    this.voiceCompressor.ratio.value = 3.0;
+    this.voiceCompressor.attack.value = 0.008;
+    this.voiceCompressor.release.value = 0.18;
+
+    this.analyser = this.ctx.createAnalyser();
+    this.analyser.fftSize = 128;
+    this.analyser.smoothingTimeConstant = 0.72;
+    this.freqData = new Uint8Array(this.analyser.frequencyBinCount);
+
+    this.gainNode = this.ctx.createGain();
+    this.gainNode.gain.value = this.volumeBoost;
+
+    this.peakLimiter = this.ctx.createDynamicsCompressor();
+    this.peakLimiter.threshold.value = -1.5;
+    this.peakLimiter.knee.value = 2;
+    this.peakLimiter.ratio.value = 18;
+    this.peakLimiter.attack.value = 0.002;
+    this.peakLimiter.release.value = 0.06;
+
+    this.highpassNode.connect(this.voiceCompressor);
+    this.voiceCompressor.connect(this.analyser);
+    this.analyser.connect(this.gainNode);
+    this.gainNode.connect(this.peakLimiter);
+
+    const outDest = externalTarget?.destinationNode || this.ctx.destination;
+    this.peakLimiter.connect(outDest);
+
+    if (externalTarget?.lipsyncNode) {
+      this.setLipsyncNode(externalTarget.lipsyncNode);
     }
 
     if (this.ctx.state === 'suspended') {
@@ -92,7 +223,7 @@ export class PcmAudioPlayer {
   }
 
   enqueueBase64Pcm(base64Data, sampleRate = 24000) {
-    if (!this.ctx || this.ctx.state === 'closed') return false;
+    if (!this.ctx || this.ctx.state === 'closed' || !this.inputNode) return false;
     if (this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
@@ -123,20 +254,19 @@ export class PcmAudioPlayer {
     this.audibleChunksCount += 1;
     this.onAudibleAudio?.(this.audibleChunksCount);
 
-    const float32 = new Float32Array(int16.length);
-    for (let i = 0; i < int16.length; i++) {
-      float32[i] = int16[i] / 32768;
-    }
+    const now = this.ctx.currentTime;
+    const isFreshStart = !this.isSpeaking || this.nextStartTime < now + 0.005;
+    const { float32 } = levelPcmChunk(int16, this.levelerState, sampleRate, isFreshStart);
 
     const audioBuffer = this.ctx.createBuffer(1, float32.length, sampleRate);
     audioBuffer.copyToChannel(float32, 0);
 
     const source = this.ctx.createBufferSource();
     source.buffer = audioBuffer;
-    source.connect(this.gainNode);
+    source.connect(this.inputNode);
 
-    const now = this.ctx.currentTime;
-    const startTime = Math.max(now + 0.015, this.nextStartTime);
+    // 45ms cushion on fresh turn/underrun prevents choppy Wi-Fi jitter; continuous chunks chain seamlessly
+    const startTime = isFreshStart ? Math.max(now + 0.045, this.nextStartTime) : this.nextStartTime;
     this.nextStartTime = startTime + audioBuffer.duration;
     this.totalSpeakingMs += audioBuffer.duration * 1000;
 
@@ -194,8 +324,12 @@ export class PcmAudioPlayer {
   async close() {
     this.interrupt();
     try {
-      this.gainNode?.disconnect();
+      this.setLipsyncNode(null);
+      this.highpassNode?.disconnect();
+      this.voiceCompressor?.disconnect();
       this.analyser?.disconnect();
+      this.gainNode?.disconnect();
+      this.peakLimiter?.disconnect();
     } catch {
       // ignore
     }
@@ -203,8 +337,13 @@ export class PcmAudioPlayer {
       await this.ctx.close().catch(() => {});
     }
     this.ctx = null;
+    this.inputNode = null;
+    this.highpassNode = null;
+    this.voiceCompressor = null;
     this.analyser = null;
     this.gainNode = null;
+    this.peakLimiter = null;
+    this.lipsyncNode = null;
   }
 }
 

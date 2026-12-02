@@ -28,6 +28,7 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     this.pttMode = false;
     this.pttPressed = false;
     this.tutorSpeaking = false;
+    this.softwareEchoGuard = false;
     this.sensitivity = 'medium'; // 'low' | 'medium' | 'high'
     this.turnWaitMs = 2400; // Wait time before ending child's turn (default: patient 2.4s)
 
@@ -46,6 +47,7 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
       if (!d) return;
       if (typeof d.muted === 'boolean') this.muted = d.muted;
       if (typeof d.rawMode === 'boolean') this.rawMode = d.rawMode;
+      if (typeof d.softwareEchoGuard === 'boolean') this.softwareEchoGuard = d.softwareEchoGuard;
       if (typeof d.pttMode === 'boolean') {
         this.pttMode = d.pttMode;
         this.gateOpen = false;
@@ -62,6 +64,9 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
       if (typeof d.tutorSpeaking === 'boolean') {
         const prev = this.tutorSpeaking;
         this.tutorSpeaking = d.tutorSpeaking;
+        if (this.tutorSpeaking && this.softwareEchoGuard) {
+          this.preSpeechRing = [];
+        }
         // If tutor just started replying while we were only sitting in trailing pause hangover,
         // close the gate quietly without firing a stray speechEnd/audioStreamEnd.
         if (!prev && this.tutorSpeaking && this.gateOpen && this.consecutiveSpeechChunks === 0) {
@@ -92,7 +97,7 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
         onsetChunks: 1,
         hangoverMax,
         echoMult: 1.8,
-        blockWhileTutorSpeaks: false,
+        blockWhileTutorSpeaks: this.softwareEchoGuard,
       };
     }
     if (this.sensitivity === 'high') {
@@ -113,7 +118,7 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
       onsetChunks: 2, // filters brief transient clicks/keyboard taps
       hangoverMax,
       echoMult: 2.6,
-      blockWhileTutorSpeaks: false,
+      blockWhileTutorSpeaks: this.softwareEchoGuard,
     };
   }
 
@@ -135,10 +140,11 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     const zcr = zeroCrossings / int16Chunk.length; // human speech typically 0.02 .. 0.38
 
     // AI voice engine: no loudness gate here; the main thread runs Silero VAD + Smart Turn.
-    // While muted, silence is forwarded so an in-progress turn still closes cleanly.
+    // While muted or holding software echo guard during tutor speech, forward silence cleanly.
     if (this.rawMode && !this.pttMode) {
-      const copy = this.muted ? new Int16Array(int16Chunk.length) : int16Chunk.slice(0);
-      this.port.postMessage({ type: 'raw', buffer: copy.buffer, rms: this.muted ? 0 : rms }, [copy.buffer]);
+      const suppress = this.muted || (this.softwareEchoGuard && this.tutorSpeaking);
+      const copy = suppress ? new Int16Array(int16Chunk.length) : int16Chunk.slice(0);
+      this.port.postMessage({ type: 'raw', buffer: copy.buffer, rms: suppress ? 0 : rms }, [copy.buffer]);
       return;
     }
 
@@ -172,9 +178,10 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     // Mode 2: Smart Adaptive Voice-Band Noise Gate with Patient Pause Hold
     const params = this._getGateParams();
 
-    // If strict echo guard is on and AI tutor is actively speaking, hold mic cleanly
+    // If echo guard is active and AI tutor is speaking, hold mic cleanly & clear pre-speech ring
     if (this.tutorSpeaking && params.blockWhileTutorSpeaks) {
       this.consecutiveSpeechChunks = 0;
+      this.preSpeechRing = [];
       if (this.gateOpen) {
         this.gateOpen = false;
         this.hangoverChunks = 0;

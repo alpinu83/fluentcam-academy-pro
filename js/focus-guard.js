@@ -139,11 +139,15 @@ export function formatFocusElapsed(sec) {
 /**
  * Play a gentle, kid-friendly two-tone bell via Web Audio (no external MP3 required).
  */
-function playGentleFocusChime() {
+function playGentleFocusChime(sharedAudioCtx = null) {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    const ownsCtx = !(sharedAudioCtx && sharedAudioCtx.state !== 'closed');
+    if (ownsCtx && !AudioCtx) return;
+    const ctx = ownsCtx ? new AudioCtx() : sharedAudioCtx;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
     const now = ctx.currentTime;
 
     const playTone = (freq, startOffset, duration) => {
@@ -163,9 +167,11 @@ function playGentleFocusChime() {
     playTone(587.33, 0, 0.14); // D5
     playTone(783.99, 0.11, 0.22); // G5
 
-    setTimeout(() => {
-      ctx.close().catch(() => {});
-    }, 500);
+    if (ownsCtx) {
+      setTimeout(() => {
+        ctx.close().catch(() => {});
+      }, 500);
+    }
   } catch {
     // ignore if audio blocked
   }
@@ -212,6 +218,7 @@ export class ClassroomFocusGuard {
     cameraAiEnabled = true,
     studentName = 'Student',
     getVideoEl = () => null,
+    getAudioCtx = () => null,
     isCamEnabled = () => false,
     isCallActive = () => false,
     isReconnecting = () => false,
@@ -226,6 +233,7 @@ export class ClassroomFocusGuard {
     this.studentName = studentName || 'Student';
 
     this.getVideoEl = getVideoEl;
+    this.getAudioCtx = getAudioCtx;
     this.isCamEnabled = isCamEnabled;
     this.isCallActive = isCallActive;
     this.isReconnecting = isReconnecting;
@@ -449,7 +457,7 @@ export class ClassroomFocusGuard {
       this.tabAwayCount += 1;
       this.tabAwayTotalSec += sec;
       this._recordEvent('tab_away', '다른 앱·화면 이탈', `${sec}초 동안 수업 화면 이탈`);
-      playGentleFocusChime();
+      playGentleFocusChime(this.getAudioCtx?.());
       this.onUiBanner({
         type: 'tab_away',
         title: '📱 수업 화면으로 돌아와 주세요!',
@@ -494,7 +502,7 @@ export class ClassroomFocusGuard {
           this.camAwayCount += 1;
           this.focusState = 'away_from_cam';
           this._recordEvent('away_from_cam', '자리 이탈 (카메라 밖)', `${sec}초 이상 얼굴 미감지`);
-          playGentleFocusChime();
+          playGentleFocusChime(this.getAudioCtx?.());
           this.onUiBanner({
             type: 'away_from_cam',
             title: '🪑 자리에 앉아 화면을 봐주세요!',
@@ -531,7 +539,7 @@ export class ClassroomFocusGuard {
             turnedTooFar ? '고개 돌림 · 딴짓 감지' : '고개 숙임 · 딴짓 감지',
             `${sec}초 이상 시선 이탈`
           );
-          playGentleFocusChime();
+          playGentleFocusChime(this.getAudioCtx?.());
           this.onUiBanner({
             type: 'look_away',
             title: '👀 선생님과 눈을 맞춰 주세요!',
@@ -569,7 +577,7 @@ export class ClassroomFocusGuard {
       this.silenceCount += 1;
       this.focusState = 'silence';
       this._recordEvent('silence', '무응답 · 집중 저하', `${sec}초 동안 대답 없음`);
-      playGentleFocusChime();
+      playGentleFocusChime(this.getAudioCtx?.());
       this.onUiBanner({
         type: 'silence',
         title: '💬 선생님이 대답을 기다리고 있어요!',
