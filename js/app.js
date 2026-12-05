@@ -7,7 +7,7 @@ import {
   buildSystemInstruction,
   pickLessonTargets,
   buildTranscriptionVocabulary,
-} from './tutors.js?v=20261129a';
+} from './tutors.js?v=20261205a';
 import {
   SPEAKING_FOCUS_MODES,
   analyzeConversationSpeaking,
@@ -60,7 +60,7 @@ import {
   getReadyVoiceAI,
   getVoiceAILoadError,
   NeuralTurnTaker,
-} from './voice-ai.js?v=20261202a';
+} from './voice-ai.js?v=20261205a';
 
 const STORAGE_KEYS = {
   API_KEY: 'fluentcam_gemini_api_key',
@@ -259,10 +259,19 @@ const state = {
   sessionWhiteboardNotes: [],
   activeQuiz: null,
 
-  // Classroom active book
+  // Classroom active book & frozen call session identity (immune to mid-call cloud sync)
   activeCallTextbook: null,
   activeCallPageIdx: 0,
   activeCallMaxPageIdx: 0,
+  activeCallStudentId: null,
+  activeCallStudentName: '',
+  activeCallTutor: null,
+  activeCallBookMode: 'library',
+  activeCallLevelKey: 'elem3_mid',
+  pageStudentTurns: 0,
+  pageEnteredAt: 0,
+  classicGateOpen: false,
+  pendingCloudSyncAfterCall: false,
 
   // Silent Transcript state (for post-call Study Report & FSRS)
   transcript: [],
@@ -1592,8 +1601,14 @@ function renderActiveCallBookPage({ notifyTutor = false } = {}) {
 
   const total = book.pages.length;
   const idx = Math.max(0, Math.min(total - 1, state.activeCallPageIdx));
+  const pageChanged = state.lastRenderedCallPageIdx !== idx;
+  state.lastRenderedCallPageIdx = idx;
   state.activeCallPageIdx = idx;
   state.activeCallMaxPageIdx = Math.max(state.activeCallMaxPageIdx || 0, idx);
+  if (pageChanged) {
+    state.pageStudentTurns = 0;
+    state.pageEnteredAt = Date.now();
+  }
   if (state.inCall && state.bookMode === 'library' && book.id && book.id !== 'custom-book') {
     recordCurrentBookPageProgress(book.id, idx, state.activeCallMaxPageIdx);
   }
@@ -1746,6 +1761,15 @@ function isTutorBusy() {
   return Boolean(state.audioPlayer?.isSpeaking || state.tutorTurnActive);
 }
 
+function isStudentBusy() {
+  const k = state.keeper;
+  return Boolean(
+    state.turnTaker?.speaking ||
+    state.classicGateOpen ||
+    (k && k.lastStudentVoiceAt && Date.now() - k.lastStudentVoiceAt < 1600)
+  );
+}
+
 function scheduleCueFlush(delayMs = 450) {
   if (state.cueFlushTimerId) clearTimeout(state.cueFlushTimerId);
   state.cueFlushTimerId = setTimeout(flushTutorCues, delayMs);
@@ -1758,24 +1782,27 @@ function flushTutorCues() {
     scheduleCueFlush(1500);
     return;
   }
-  if (isTutorBusy() && Date.now() - state.cueQueuedAt < 12000) {
+  if ((isTutorBusy() || isStudentBusy()) && Date.now() - state.cueQueuedAt < 12000) {
     scheduleCueFlush(900);
     return;
   }
-  const text = state.pendingTutorCues.splice(0).join('\n');
-  state.liveClient.sendTextTurn(text);
+  const items = state.pendingTutorCues.splice(0);
+  const forceTurn = items.some((x) => x.forceTurn);
+  const text = items.map((x) => x.text).join('\n');
+  state.liveClient.sendTextTurn(text, { forceTurn });
 }
 
-function sendTutorCue(text, { urgent = false } = {}) {
+function sendTutorCue(text, { urgent = false, forceTurn = false } = {}) {
   if (!state.inCall || !state.liveClient || !text) return;
+  const busy = isTutorBusy() || isStudentBusy();
   const canSendNow =
-    !state.isReconnecting && !state.waitingForNetwork && state.liveClient.isOpen() && (urgent || !isTutorBusy());
+    !state.isReconnecting && !state.waitingForNetwork && state.liveClient.isOpen() && (urgent || !busy);
   if (canSendNow && state.pendingTutorCues.length === 0) {
-    state.liveClient.sendTextTurn(text);
+    state.liveClient.sendTextTurn(text, { forceTurn });
     return;
   }
   if (state.pendingTutorCues.length === 0) state.cueQueuedAt = Date.now();
-  state.pendingTutorCues.push(text);
+  state.pendingTutorCues.push({ text, forceTurn: Boolean(forceTurn) });
   if (state.pendingTutorCues.length > 4) state.pendingTutorCues.splice(0, state.pendingTutorCues.length - 4);
   scheduleCueFlush(urgent ? 200 : 900);
 }
@@ -1845,6 +1872,24 @@ function preloadVoiceEngine() {
     });
 }
 
+let preloadedAvatarAssets = false;
+function preload3dAvatarAssets() {
+  if (preloadedAvatarAssets || state.avatarMode !== '3d') return;
+  preloadedAvatarAssets = true;
+  const tutor = getSelectedTutor();
+  const urls = [
+    './vendor/talkinghead/talkinghead.mjs',
+    './vendor/headaudio/headaudio.min.mjs',
+    './vendor/headaudio/headworklet.min.mjs',
+    './vendor/headaudio/model-en-mixed.bin',
+    tutor?.avatar3d ? `./${tutor.avatar3d}` : null,
+  ].filter(Boolean);
+  // Warm browser & Service Worker cache silently so 3D avatar pops in quickly when class starts
+  urls.forEach((u) => {
+    fetch(u).catch(() => {});
+  });
+}
+
 // ==================== CONVERSATION KEEPER ====================
 // Keeps the lesson talking like a real teacher would. Patterns ported from open-source voice agent
 // frameworks: Pipecat (unanswered user turns, UserIdleProcessor), LiveKit Agents
@@ -1855,7 +1900,7 @@ function preloadVoiceEngine() {
 //     -> the tutor continues where it stopped.
 //  3. Quiet child: escalating help (simpler re-ask -> sentence starter -> fun mini-question).
 //  4. Stuck session: two rescues in a row get no reply -> resume the Live session.
-const KEEPER_IDLE_STEPS_MS = [7000, 9000, 11000];
+const KEEPER_IDLE_STEPS_MS = [8500, 10500, 12500];
 
 function resetConversationKeeper() {
   state.keeper = {
@@ -1917,6 +1962,8 @@ function keeperOnStudentText(text) {
   if (!k) return;
   k.studentTurnText += text;
   k.lastInputTranscriptAt = Date.now();
+  k.studentEndedAt = 0;
+  k.rescueCount = 0;
   k.idleLevel = 0;
 }
 
@@ -1927,22 +1974,29 @@ function keeperOnStudentVoice() {
   if (now - k.lastStudentVoiceAt > 1500) k.studentBurstMs = 0;
   k.studentBurstMs += 100;
   k.lastStudentVoiceAt = now;
+  k.studentEndedAt = 0;
+  k.rescueCount = 0;
   k.idleLevel = 0;
 }
 
 function keeperOnStudentSpeechEnd() {
   const k = state.keeper;
   if (!k) return;
+  const said = k.studentTurnText.trim();
+  // Count genuine student answers on the current textbook page so premature page flips are blocked
+  if (said.length >= 2 || k.studentBurstMs >= 700) {
+    state.pageStudentTurns = (state.pageStudentTurns || 0) + 1;
+  }
   // Ignore tiny noise bursts (coughs, taps); real answers get checked for a reply
-  if (k.studentBurstMs >= 400 || k.studentTurnText.trim()) {
+  if (k.studentBurstMs >= 400 || said) {
     k.studentEndedAt = Date.now();
   }
 }
 
-function sendKeeperCue(text) {
+function sendKeeperCue(text, { forceTurn = false } = {}) {
   if (!state.keeper) return;
   state.keeper.lastCueAt = Date.now();
-  sendTutorCue(text);
+  sendTutorCue(text, { forceTurn });
 }
 
 function conversationKeeperTick() {
@@ -1950,9 +2004,9 @@ function conversationKeeperTick() {
   if (!k || !state.inCall || state.isReconnecting || state.waitingForNetwork) return;
   if (!state.liveClient?.isOpen() || document.hidden) return;
   const now = Date.now();
-  const name = getStudentDisplayName();
+  const name = state.activeCallStudentName || getStudentDisplayName();
   const tutorBusy = isTutorBusy() || state.pendingTutorCues.length > 0;
-  const studentTalking = now - k.lastStudentVoiceAt < 900;
+  const studentTalking = isStudentBusy();
   if (tutorBusy || studentTalking) return;
 
   // 1) False interruption: tutor was cut off, but no words from the child arrived
@@ -1967,7 +2021,8 @@ function conversationKeeperTick() {
       sendKeeperCue(
         `[CLASSROOM APP] Background noise cut you off, and ${name} did not actually say anything. Continue naturally from where you stopped${
           partial ? ` (you were saying: "${partial.slice(-140)}")` : ''
-        }, then finish with your question.`
+        }, then finish with your question.`,
+        { forceTurn: true }
       );
       return;
     }
@@ -1978,29 +2033,36 @@ function conversationKeeperTick() {
     const waitMs = k.rescueCount === 0 ? 4500 : 6500;
     if (now - k.studentEndedAt < waitMs) return;
     const said = k.studentTurnText.trim();
-    if (k.rescueCount >= 2 || (!said && k.rescueCount >= 1)) {
-      // Rescues without any reply: the Live session is stuck -> resume it (keeps lesson memory)
+    if (!said) {
+      // Never kill/reconnect the Live session over an empty transcript (could be a cough/noise/sigh).
+      if (k.rescueCount === 0 && k.studentBurstMs >= 700) {
+        k.rescueCount += 1;
+        k.studentEndedAt = now;
+        k.stats.unansweredRescues += 1;
+        sendKeeperCue(
+          `[CLASSROOM APP] ${name} tried to say something, but it was too quiet or unclear to hear. Warmly ask them to say it again a little louder, and give a short sentence starter.`,
+          { forceTurn: true }
+        );
+      } else {
+        k.studentEndedAt = 0;
+        k.rescueCount = 0;
+      }
+      return;
+    }
+    if (k.rescueCount >= 2) {
+      // Two forced rescues on real recognized speech got zero reply: Live session is truly wedged -> reconnect cleanly
       k.studentEndedAt = 0;
       k.rescueCount = 0;
       k.stats.stuckReconnects += 1;
-      scheduleSeamlessReconnect({ code: 1000, reason: 'stuck-no-reply', proactive: true });
-      return;
-    }
-    if (!said && k.rescueCount === 0) {
-      // Speech without any recognized words: ask once, gently, to say it again
-      k.rescueCount += 1;
-      k.studentEndedAt = now;
-      k.stats.unansweredRescues += 1;
-      sendKeeperCue(
-        `[CLASSROOM APP] ${name} tried to say something, but it was too quiet or unclear to hear. Warmly ask them to say it again a little louder, and give a short sentence starter.`
-      );
+      scheduleSeamlessReconnect({ code: 1000, reason: 'stuck-no-reply', proactive: true, skipHandle: true });
       return;
     }
     k.rescueCount += 1;
     k.studentEndedAt = now;
     k.stats.unansweredRescues += 1;
     sendKeeperCue(
-      `[CLASSROOM APP] ${name} just said: "${said.slice(-200)}" and you have not answered yet. Respond now as their teacher: react specifically to what they said (praise or gently fix one thing), then continue the lesson with ONE question.`
+      `[CLASSROOM APP] ${name} just said: "${said.slice(-200)}" and you have not answered yet. Respond now as their teacher: react specifically to what they said (praise or gently fix one thing), then continue the lesson with ONE question.`,
+      { forceTurn: true }
     );
     return;
   }
@@ -2017,7 +2079,7 @@ function conversationKeeperTick() {
     `[CLASSROOM APP] ${name} is still not answering. Switch to a super-easy, fun mini-question or quick game about today's lesson to get them talking again. Stay upbeat, never scold.`,
   ];
   k.stats.idleNudges += 1;
-  sendKeeperCue(ladder[k.idleLevel]);
+  sendKeeperCue(ladder[k.idleLevel], { forceTurn: true });
   k.idleLevel += 1;
 }
 
@@ -2031,7 +2093,18 @@ async function handleGeminiToolCall(fnCall) {
   if (name === 'turn_textbook_page') {
     const book = state.activeCallTextbook;
     if (!book || !book.pages?.length) return { ok: false, message: 'No textbook active.' };
-    const targetIdx = Math.max(0, Math.min(book.pages.length - 1, Number(args.pageNumber || 1) - 1));
+    const requestedIdx = Math.max(0, Math.min(book.pages.length - 1, Number(args.pageNumber || 1) - 1));
+    const currentIdx = state.activeCallPageIdx;
+    // Guard 1: Prevent premature forward page jumps before the child actually practiced this page
+    if (requestedIdx > currentIdx && state.pageStudentTurns < 2 && Date.now() - (state.pageEnteredAt || 0) < 45000) {
+      return {
+        ok: false,
+        stayedOnPage: currentIdx + 1,
+        message: `Stay on Page ${currentIdx + 1} for now — the student has only had ${state.pageStudentTurns} turn(s) here. Finish their current answer and practice 1–2 more short exchanges on Page ${currentIdx + 1} before turning the page.`,
+      };
+    }
+    // Guard 2: Advance at most 1 page forward per tool call so the lesson never skips a section
+    const targetIdx = requestedIdx > currentIdx + 1 ? currentIdx + 1 : requestedIdx;
     state.activeCallPageIdx = targetIdx;
     renderActiveCallBookPage({ notifyTutor: false });
     showToast(`선생님이 교재를 ${targetIdx + 1}쪽으로 넘겼어요!`);
@@ -2341,7 +2414,8 @@ async function startCall() {
       await state.callAudioCtx.resume().catch(() => {});
     }
 
-    // 2. Stable audio mode disables OS hardware AEC/AGC pumping ("커졌다 작아졌다") and uses software echo guard
+    // 2. Start camera/mic acquisition AND AI voice engine warm-wait in PARALLEL
+    //    so waiting for ONNX never adds sequential seconds on top of media setup!
     const useStableAudio = state.audioStabilityMode !== 'os_aec';
     const audioConstraints = useStableAudio
       ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
@@ -2364,16 +2438,24 @@ async function startCall() {
       }
     };
 
-    let stream;
-    if (state.shareCamera) {
-      try {
-        stream = await acquireMedia(true);
-      } catch {
-        stream = await acquireMedia(false);
-        showToast('카메라를 찾을 수 없어 음성 모드로 시작합니다.');
-      }
-    } else {
-      stream = await acquireMedia(false);
+    let voiceFallbackReason = '';
+    const voiceAiPromise =
+      state.voiceEngine === 'ai'
+        ? state.speechMode === 'ptt'
+          ? ((voiceFallbackReason = 'ptt'), Promise.resolve(null))
+          : waitForVoiceAI(getReadyVoiceAI() ? 50 : 1200)
+        : Promise.resolve(null);
+
+    const mediaPromise = state.shareCamera
+      ? acquireMedia(true).catch(() => {
+          showToast('카메라를 찾을 수 없어 음성 모드로 시작합니다.');
+          return acquireMedia(false);
+        })
+      : acquireMedia(false);
+
+    const [stream, neuralEngine] = await Promise.all([mediaPromise, voiceAiPromise]);
+    if (state.voiceEngine === 'ai' && state.speechMode !== 'ptt' && !neuralEngine) {
+      voiceFallbackReason = getVoiceAILoadError() || 'loading';
     }
 
     state.callStream = stream;
@@ -2384,10 +2466,21 @@ async function startCall() {
     state.studentSpeakingMs = 0;
     state.sessionStarsEarned = 0;
     state.sessionWhiteboardNotes = [];
+    // Freeze active session identity so mid-call cloud sync can never switch student/book/tutor
+    state.activeCallStudentId = state.activeStudentId;
+    state.activeCallStudentName = studentName;
+    state.activeCallTutor = tutor;
+    state.activeCallBookMode = state.bookMode;
+    state.activeCallLevelKey = state.levelKey;
     state.activeCallTextbook = textbook;
     state.activeCallPageIdx =
       textbook && state.bookMode === 'library' ? getSavedBookResumePageIdx(state.activeStudentId, textbook) : 0;
     state.activeCallMaxPageIdx = state.activeCallPageIdx;
+    state.lastRenderedCallPageIdx = -1;
+    state.pageStudentTurns = 0;
+    state.pageEnteredAt = Date.now();
+    state.classicGateOpen = false;
+    state.pendingCloudSyncAfterCall = false;
     state.lessonTargets = pickLessonTargets(textbook);
     state.wrapUpCueSent = false;
     state.pendingTutorCues = [];
@@ -2405,7 +2498,7 @@ async function startCall() {
     el.callTutorImg.style.transform = '';
     el.callAvatar3dMount.classList.add('hidden');
     el.callTutorName.textContent = `${tutor.name} · ${tutor.accentLabel}`;
-    el.callTutorState.textContent = '교실 준비 중...';
+    el.callTutorState.textContent = '선생님 연결 중...';
     el.callStarCount.textContent = '0';
     el.callStudentChip.textContent = `${studentName} · ${LEVELS[state.levelKey].shortLabel}`;
     el.pipStudentLabel.textContent = studentName;
@@ -2430,30 +2523,7 @@ async function startCall() {
     updateCallPaceUI(state.speakingPace);
     updateCallVolumeUI(state.tutorVolumeBoost);
 
-    // 3D Lip-Sync Avatar (shares single callAudioCtx & bypasses TalkingHead's attenuating ConvolverNode)
-    let lipsyncNode = null;
-    state.using3dInCall = false;
-    if (state.avatarMode === '3d') {
-      el.avatar3dStatusBadge.classList.remove('hidden');
-      el.callAvatar3dMount.classList.remove('hidden');
-      state.avatar3d = new Avatar3DController(el.callAvatar3dMount, (status) => {
-        el.avatar3dStatusBadge.textContent = status;
-      });
-      const ok = await state.avatar3d.init({
-        avatarUrl: tutor.avatar3d,
-        body: tutor.body3d,
-        mood: 'happy',
-        audioCtx: state.callAudioCtx,
-      });
-      el.avatar3dStatusBadge.classList.add('hidden');
-      if (ok) {
-        state.using3dInCall = true;
-        lipsyncNode = state.avatar3d.getAudioTarget()?.lipsyncNode || null;
-      }
-    }
-    updateAvatarLayerUI();
-
-    // PCM Audio Player with Broadcast Voice Leveler, Peak Limiter, Volume Boost & 380ms Post-Speech Echo Hold
+    // PCM Audio Player with Broadcast Voice Leveler, Peak Limiter, Volume Boost & 280ms Post-Speech Echo Hold
     state.callAudibleChunks = 0;
     state.turnAudibleChunks = 0;
     state.lastSilentRecoveryAt = 0;
@@ -2471,11 +2541,11 @@ async function startCall() {
         if (isSpeaking) {
           setMicTutorSpeakingFlag(true);
         } else if (useStableAudio) {
-          // Keep mic echo guard held 380ms after teacher finishes so room reverb never leaks back
+          // Keep mic echo guard held 280ms after teacher finishes so room reverb never leaks back
           state.tutorEchoHoldTimerId = setTimeout(() => {
             state.tutorEchoHoldTimerId = null;
             if (!state.audioPlayer?.isSpeaking) setMicTutorSpeakingFlag(false);
-          }, 380);
+          }, 280);
         } else {
           setMicTutorSpeakingFlag(false);
         }
@@ -2505,9 +2575,60 @@ async function startCall() {
     );
     await state.audioPlayer.init({
       audioCtx: state.callAudioCtx,
-      lipsyncNode,
+      lipsyncNode: null,
       volumeBoost: state.tutorVolumeBoost,
     });
+
+    // 3D Lip-Sync Avatar loads in the BACKGROUND (non-blocking!):
+    // Keep mount laid out (opacity: 0) so Three.js gets real canvas dimensions while the portrait shows cleanly,
+    // then smoothly switch to 3D lip-sync the moment it is ready!
+    state.using3dInCall = false;
+    updateAvatarLayerUI();
+    if (state.avatarMode === '3d') {
+      el.avatar3dStatusBadge.textContent = '3D 아바타 준비 중...';
+      el.avatar3dStatusBadge.classList.remove('hidden');
+      el.callAvatar3dMount.style.opacity = '0';
+      el.callAvatar3dMount.style.pointerEvents = 'none';
+      el.callAvatar3dMount.classList.remove('hidden');
+      const avatarInstance = new Avatar3DController(el.callAvatar3dMount, (status) => {
+        if (state.avatar3d === avatarInstance) el.avatar3dStatusBadge.textContent = status;
+      });
+      state.avatar3d = avatarInstance;
+      avatarInstance
+        .init({
+          avatarUrl: tutor.avatar3d,
+          body: tutor.body3d,
+          mood: 'happy',
+          audioCtx: state.callAudioCtx,
+        })
+        .then((ok) => {
+          if (state.avatar3d !== avatarInstance) {
+            avatarInstance.dispose().catch(() => {});
+            return;
+          }
+          el.avatar3dStatusBadge.classList.add('hidden');
+          el.callAvatar3dMount.style.opacity = '';
+          el.callAvatar3dMount.style.pointerEvents = '';
+          if (ok && state.inCall) {
+            state.using3dInCall = true;
+            const lipsyncNode = avatarInstance.getAudioTarget()?.lipsyncNode || null;
+            if (lipsyncNode) state.audioPlayer?.setLipsyncNode(lipsyncNode);
+            updateAvatarLayerUI();
+            window.dispatchEvent(new Event('resize'));
+            avatarInstance.playGesture('handup', 1.8);
+          } else {
+            el.callAvatar3dMount.classList.add('hidden');
+          }
+        })
+        .catch(() => {
+          if (state.avatar3d === avatarInstance) {
+            el.avatar3dStatusBadge.classList.add('hidden');
+            el.callAvatar3dMount.style.opacity = '';
+            el.callAvatar3dMount.style.pointerEvents = '';
+            el.callAvatar3dMount.classList.add('hidden');
+          }
+        });
+    }
 
     // Build Cross-Session Learner Memory from past reports & due FSRS phrases
     const learnerMemory = buildLearnerMemory({
@@ -2517,7 +2638,7 @@ async function startCall() {
     });
 
     // Connect Gemini Live WebSocket (with 1011/Wi-Fi auto-reconnect & automatic model failover)
-    const systemInstruction = buildSystemInstruction({
+    const systemInstructionParams = {
       tutor,
       studentName,
       levelKey: state.levelKey,
@@ -2530,26 +2651,13 @@ async function startCall() {
       learnerMemoryBlock: learnerMemory.promptBlock,
       lessonTargets: state.lessonTargets,
       lessonMinutes: LESSON_TARGET_MIN,
-    });
+    };
+    const systemInstruction = buildSystemInstruction(systemInstructionParams);
 
     const turnWaitCfg = TURN_WAIT_CONFIG[state.turnWaitMode] || TURN_WAIT_CONFIG.patient;
     const isIpadOrIos =
       /iPad|iPhone|iPod/i.test(navigator.userAgent || '') ||
       (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
-
-    // AI voice engine (Silero VAD + Smart Turn): use it when it is ready within a moment, otherwise this
-    // class runs in classic mode and the engine keeps loading in the background for the next class.
-    let neuralEngine = null;
-    let voiceFallbackReason = '';
-    if (state.voiceEngine === 'ai') {
-      if (state.speechMode === 'ptt') {
-        voiceFallbackReason = 'ptt';
-      } else {
-        el.callTutorState.textContent = 'AI 음성 인식 준비 중...';
-        neuralEngine = await waitForVoiceAI(getReadyVoiceAI() ? 100 : 3500);
-        if (!neuralEngine) voiceFallbackReason = getVoiceAILoadError() || 'loading';
-      }
-    }
 
     state.isReconnecting = false;
     state.reconnectAttempts = 0;
@@ -2561,6 +2669,7 @@ async function startCall() {
       model: liveModel,
       voiceName: tutor.voiceName,
       baseSystemInstruction: systemInstruction,
+      systemInstructionParams,
       tools: state.enableTools ? buildClassroomToolDeclarations() : [],
       strictNoiseGuard: state.noiseSensitivity === 'high' || useStableAudio,
       silenceDurationMs: turnWaitCfg.ms,
@@ -2593,6 +2702,7 @@ async function startCall() {
       },
       onInputTranscription: (text) => {
         keeperOnStudentText(text);
+        state.turnTaker?.setPartialTranscript(state.keeper.studentTurnText);
         appendOrUpdateTurn('user', text);
         state.focusGuard?.notifyStudentActivity();
       },
@@ -2655,6 +2765,13 @@ async function startCall() {
       },
     });
 
+    // Load AudioWorklet AND connect Gemini Live WebSocket in PARALLEL for instant greeting startup!
+    state.captureAudioCtx = state.callAudioCtx;
+    if (state.captureAudioCtx.state === 'suspended') {
+      await state.captureAudioCtx.resume().catch(() => {});
+    }
+    const workletLoadPromise = state.captureAudioCtx.audioWorklet.addModule('./js/audio-worklet.js?v=20261202a');
+
     const connectedModel = await connectLiveWithFallback({
       client: state.liveClient,
       cfg: state.activeCallConfig,
@@ -2665,12 +2782,37 @@ async function startCall() {
       showToast(`안정적인 연결을 위해 [${connectedModel}] 모델로 자동 전환했어요.`, 3600);
     }
 
-    // Smart Noise-Gate AudioWorklet on the SAME shared callAudioCtx (prevents iOS/Android dual-context ducking)
-    state.captureAudioCtx = state.callAudioCtx;
-    if (state.captureAudioCtx.state === 'suspended') {
-      await state.captureAudioCtx.resume().catch(() => {});
+    // Trigger the opening greeting IMMEDIATELY after setupComplete (don't wait for mic worklet or timers!)
+    state.inCall = true;
+    state.callStartMs = Date.now();
+    el.tutorStageCard.classList.add('connected');
+    el.callTutorState.textContent = '인사하는 중...';
+    el.callTimer.textContent = '00:00';
+
+    if (state.audioPlayer?.ctx?.state === 'suspended') {
+      state.audioPlayer.ctx.resume().catch(() => {});
     }
-    await state.captureAudioCtx.audioWorklet.addModule('./js/audio-worklet.js?v=20261202a');
+
+    const startPageNum = state.activeCallPageIdx + 1;
+    const resumeNote =
+      textbook && startPageNum > 1
+        ? ` We left off at Page ${startPageNum} last time—continue right from Page ${startPageNum}!`
+        : '';
+    const memoryHint =
+      learnerMemory.hasHistory && learnerMemory.reviewPhrases.length > 0
+        ? ' Start with a warm welcome back and a quick 1-question warm-up before diving in!'
+        : '';
+    const openingCue = textbook
+      ? `Hi ${tutor.name}! My name is ${studentName}. I have "${textbook.title}" open to Page ${startPageNum}.${resumeNote}${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE easy opening question!`
+      : `Hi ${tutor.name}! My name is ${studentName}.${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE fun question to get me speaking English!`;
+
+    state.avatar3d?.playGesture('handup', 2.0);
+    state.liveClient?.sendTextTurn(openingCue, { forceTurn: true });
+    startOpeningGreetingWatchdog(openingCue);
+
+    // Finish attaching the mic capture worklet while Gemini is already generating the opening greeting
+    await workletLoadPromise;
+    if (!state.inCall || !state.captureAudioCtx || state.captureAudioCtx.state === 'closed') return;
 
     const micSource = state.captureAudioCtx.createMediaStreamSource(stream);
     const workletNode = new AudioWorkletNode(state.captureAudioCtx, 'pcm16k-capture-processor');
@@ -2682,7 +2824,7 @@ async function startCall() {
       turnWaitMs: turnWaitCfg.ms,
       pttMode: state.callPttMode,
       pttPressed: false,
-      tutorSpeaking: false,
+      tutorSpeaking: Boolean(state.audioPlayer?.isSpeaking),
       softwareEchoGuard: useStableAudio,
       rawMode: Boolean(neuralEngine),
     });
@@ -2711,12 +2853,18 @@ async function startCall() {
               keeperOnStudentSpeechEnd();
               state.focusGuard?.notifyStudentVoiceEnd();
             },
+            onTurnAborted: () => {
+              state.liveClient?.sendActivityEnd();
+            },
             onPhase: (phase) => updateNeuralVoiceBadge(phase),
             onError: () => {},
           },
         })
       : null;
-    if (state.turnTaker) updateNeuralVoiceBadge('idle');
+    if (state.turnTaker) {
+      if (state.audioPlayer?.isSpeaking) state.turnTaker.setTutorSpeaking(true);
+      updateNeuralVoiceBadge('idle');
+    }
 
     workletNode.port.onmessage = (event) => {
       const msg = event.data;
@@ -2732,6 +2880,7 @@ async function startCall() {
       }
 
       if (msg.type === 'speechEnd') {
+        state.classicGateOpen = false;
         if (msg.reason !== 'tutorStarted') keeperOnStudentSpeechEnd();
         state.focusGuard?.notifyStudentVoiceEnd();
         if (msg.reason !== 'tutorStarted' && !state.isReconnecting) {
@@ -2745,6 +2894,7 @@ async function startCall() {
       }
 
       if (typeof msg.rms === 'number') {
+        state.classicGateOpen = Boolean(msg.gateOpen);
         const level = Math.min(1, msg.rms * 6.5);
         const showRing = !state.micMuted && Boolean(msg.gateOpen) && !msg.inPause && level > 0.05;
         el.callMicRing.style.opacity = showRing ? String(Math.min(0.95, level)) : '0';
@@ -2803,12 +2953,6 @@ async function startCall() {
     workletNode.connect(silentGain);
     silentGain.connect(state.captureAudioCtx.destination);
 
-    state.inCall = true;
-    state.callStartMs = Date.now();
-    el.tutorStageCard.classList.add('connected');
-    el.callTutorState.textContent = '인사하는 중...';
-    el.callTimer.textContent = '00:00';
-
     state.callTimerId = setInterval(() => {
       const elapsed = Math.floor((Date.now() - state.callStartMs) / 1000);
       el.callTimer.textContent = formatDuration(elapsed);
@@ -2841,6 +2985,8 @@ async function startCall() {
       : state.videoIntervalMs;
 
     if (state.camEnabled && effectiveVideoIntervalMs > 0) {
+      const firstFrame = captureWebcamJpegBase64(0.58, 420);
+      if (firstFrame) state.liveClient?.sendVideoFrameBase64(firstFrame);
       state.videoTimerId = setInterval(() => {
         if (state.isReconnecting || state.audioPlayer?.isSpeaking) return;
         const maxW = isIpadOrIos ? 384 : 480;
@@ -2854,35 +3000,6 @@ async function startCall() {
     acquireWakeLock();
     if (state.keeperTimerId) clearInterval(state.keeperTimerId);
     state.keeperTimerId = setInterval(conversationKeeperTick, 500);
-
-    if (state.audioPlayer?.ctx?.state === 'suspended') {
-      state.audioPlayer.ctx.resume().catch(() => {});
-    }
-
-    const startPageNum = state.activeCallPageIdx + 1;
-    const resumeNote =
-      textbook && startPageNum > 1
-        ? ` We left off at Page ${startPageNum} last time—continue right from Page ${startPageNum}!`
-        : '';
-    const memoryHint =
-      learnerMemory.hasHistory && learnerMemory.reviewPhrases.length > 0
-        ? ' Start with a warm welcome back and a quick 1-question warm-up before diving in!'
-        : '';
-    const openingCue = textbook
-      ? `Hi ${tutor.name}! My name is ${studentName}. I have "${textbook.title}" open to Page ${startPageNum}.${resumeNote}${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE easy opening question!`
-      : `Hi ${tutor.name}! My name is ${studentName}.${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE fun question to get me speaking English!`;
-
-    setTimeout(() => {
-      if (!state.inCall) return;
-      // Only push an initial camera frame if continuous video streaming is enabled (keeps manual-snapshot mode pure audio & immune to 1011)
-      if (state.camEnabled && effectiveVideoIntervalMs > 0) {
-        const firstFrame = captureWebcamJpegBase64(0.58, 420);
-        if (firstFrame) state.liveClient?.sendVideoFrameBase64(firstFrame);
-      }
-      state.avatar3d?.playGesture('handup', 2.0);
-      state.liveClient?.sendTextTurn(openingCue, { forceTurn: true });
-      startOpeningGreetingWatchdog(openingCue);
-    }, 180);
   } catch (err) {
     await teardownCallResources();
     switchView('kidhome');
@@ -3007,21 +3124,18 @@ function stopVideoAutoTimer() {
   }
 }
 
-function buildReconnectContinuityInstruction(baseInstruction) {
+function buildReconnectContinuityInstruction(baseInstruction, cfg = null) {
+  // Rebuild system instruction for the CURRENT textbook page so reconnects never jump back to Page 1!
+  const freshBase = cfg?.systemInstructionParams
+    ? buildSystemInstruction({ ...cfg.systemInstructionParams, activePageIdx: state.activeCallPageIdx })
+    : baseInstruction;
   const recent = state.transcript
     .filter((t) => t && t.text && t.text.trim())
-    .slice(-12)
+    .slice(-16)
     .map((t) => `${t.role === 'user' ? 'Student' : 'Tutor'}: ${t.text.trim()}`)
     .join('\n');
   const activeBook = state.activeCallTextbook;
-  const activePage = activeBook?.pages?.[state.activeCallPageIdx];
-  const pageNote = activeBook
-    ? `Currently on Page ${state.activeCallPageIdx + 1} of "${activeBook.title}".${
-        activePage && state.activeCallPageIdx > 0
-          ? `\nActive Page Content:\n- ${formatSingleTextbookPage(activePage, state.activeCallPageIdx + 1)}`
-          : ''
-      }`
-    : '';
+  const pageNote = activeBook ? `Currently on Page ${state.activeCallPageIdx + 1} of "${activeBook.title}".` : '';
   const mins = state.callStartMs ? Math.max(1, Math.round((Date.now() - state.callStartMs) / 60000)) : 0;
   const boardNotes = state.sessionWhiteboardNotes
     .slice(-4)
@@ -3038,13 +3152,13 @@ function buildReconnectContinuityInstruction(baseInstruction) {
   ]
     .filter(Boolean)
     .join('\n');
-  return `${baseInstruction}
+  return `${freshBase}
 
-[SEAMLESS RECONNECTION CONTEXT — DO NOT RESTART THE LESSON!]
-There was a brief network hiccup and you are right back in the middle of the live class!
+[SEAMLESS RECONNECTION CONTEXT — DO NOT RESTART OR CHANGE THE LESSON!]
+There was a brief network hiccup and you are right back in the EXACT SAME live class on the EXACT SAME page!
 ${pageNote}
 ${progressLines ? `Lesson progress:\n${progressLines}\n` : ''}${recent ? `Most recent conversation right before the blip:\n${recent}\n` : ''}
-Continue naturally right from where you left off in 1 short warm sentence (do NOT re-introduce yourself from scratch or apologize at length).`;
+Continue naturally right from where you left off in 1 short warm sentence (do NOT re-introduce yourself, do NOT switch topics or pages, and do NOT apologize at length).`;
 }
 
 async function connectLiveWithFallback({ client, cfg, preferredModel }) {
@@ -3128,7 +3242,7 @@ function triggerManualReconnect() {
   scheduleSeamlessReconnect({ code: 1006, reason: 'manual-retry', proactive: false });
 }
 
-function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false } = {}) {
+function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false, skipHandle = false } = {}) {
   if (!state.inCall || state.isReconnecting || !state.activeCallConfig) return;
 
   finalizeActiveTurns();
@@ -3201,12 +3315,12 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
 
     // Never reuse a potentially poisoned resumption handle after 1011, 1007, or 1008 server errors;
     // reuse handle only for clean proactive goAway rotations and clean 1006 Wi-Fi blips.
-    const canReuseHandle = proactive || (code === 1006 && attemptNum === 1);
+    const canReuseHandle = !skipHandle && (proactive || (code === 1006 && attemptNum === 1));
     const handle = canReuseHandle && !state.skipResumeHandleOnce ? getUsableResumptionHandle(nextModel) : null;
     state.skipResumeHandleOnce = false;
     const reconnectInstruction = handle
       ? cfg.baseSystemInstruction
-      : buildReconnectContinuityInstruction(cfg.baseSystemInstruction);
+      : buildReconnectContinuityInstruction(cfg.baseSystemInstruction, cfg);
 
     try {
       await connectLiveOnce(state.liveClient, cfg, nextModel, {
@@ -3437,10 +3551,10 @@ function clearOpeningGreetingWatchdog() {
 function startOpeningGreetingWatchdog(openingCue) {
   clearOpeningGreetingWatchdog();
 
-  // Stage 1 (5s): If zero audible audio has arrived, force-trigger a fresh greeting turn
+  // Stage 1 (3.2s): If zero audible audio has arrived, force-trigger a fresh greeting turn
   state.openingRetryTimerId = setTimeout(() => {
     state.openingRetryTimerId = null;
-    if (!state.inCall || state.isReconnecting || state.callAudibleChunks > 0) return;
+    if (!state.inCall || state.isReconnecting || state.callAudibleChunks > 0 || state.tutorTurnActive) return;
     if (state.audioPlayer?.ctx?.state === 'suspended') {
       state.audioPlayer.ctx.resume().catch(() => {});
     }
@@ -3449,12 +3563,21 @@ function startOpeningGreetingWatchdog(openingCue) {
       'Hello! Are you ready? Please greet me aloud right now in 1 short cheerful sentence!',
       { forceTurn: true }
     );
-  }, 5000);
+  }, 3200);
 
-  // Stage 2 (10.5s): Still silent -> immediately failover to backup Free-Tier Live model (e.g. 3.1-flash-live-preview)
+  // Stage 2 (7.5s): Still silent -> immediately failover to backup Free-Tier Live model (e.g. 3.1-flash-live-preview)
   state.openingFailoverTimerId = setTimeout(async () => {
     state.openingFailoverTimerId = null;
-    if (!state.inCall || state.isReconnecting || state.callAudibleChunks > 0 || !state.activeCallConfig) return;
+    if (
+      !state.inCall ||
+      state.isReconnecting ||
+      state.callAudibleChunks > 0 ||
+      state.tutorTurnActive ||
+      state.transcript.length > 0 ||
+      !state.activeCallConfig
+    ) {
+      return;
+    }
 
     const cfg = state.activeCallConfig;
     const candidates = getOrderedLiveModelCandidates(cfg.model);
@@ -3477,7 +3600,7 @@ function startOpeningGreetingWatchdog(openingCue) {
     } catch {
       state.isReconnecting = false;
     }
-  }, 10500);
+  }, 7500);
 }
 
 function resetEndCallConfirm() {
@@ -3526,6 +3649,8 @@ async function teardownCallResources() {
   state.skipResumeHandleOnce = false;
   state.pendingTutorCues = [];
   state.tutorTurnActive = false;
+  state.classicGateOpen = false;
+  state.pageStudentTurns = 0;
   if (state.goAwayTimerId) clearTimeout(state.goAwayTimerId);
   if (state.cueFlushTimerId) clearTimeout(state.cueFlushTimerId);
   state.goAwayTimerId = null;
@@ -3607,13 +3732,14 @@ async function endCall() {
   const speakingStats = analyzeConversationSpeaking(cleanTranscript);
   const focusStats = state.focusGuard ? state.focusGuard.getSummary() : null;
 
-  const tutor = getSelectedTutor();
-  const studentName = getStudentDisplayName();
-  const topicLabel = getLessonTitleLabel();
-  const levelLabel = LEVELS[state.levelKey].label;
+  const callStudentId = state.activeCallStudentId || state.activeStudentId;
+  const tutor = state.activeCallTutor || getSelectedTutor();
+  const studentName = state.activeCallStudentName || getStudentDisplayName(callStudentId);
+  const topicLabel = getLessonTitleLabel(state.profiles[callStudentId] || getProfile());
+  const levelLabel = (LEVELS[state.activeCallLevelKey] || LEVELS[state.levelKey]).label;
   const activeBook = state.activeCallTextbook;
   const bookId = activeBook?.id || null;
-  const isLibraryBook = Boolean(state.bookMode === 'library' && bookId && bookId !== 'custom-book');
+  const isLibraryBook = Boolean((state.activeCallBookMode || state.bookMode) === 'library' && bookId && bookId !== 'custom-book');
   const totalBookPages = activeBook?.pages?.length || 1;
   const lastPageIdx = state.activeCallPageIdx || 0;
   const maxPageIdx = Math.max(state.activeCallMaxPageIdx || 0, lastPageIdx);
@@ -3647,6 +3773,10 @@ async function endCall() {
   }
 
   if (cleanTranscript.length < 2) {
+    if (state.pendingCloudSyncAfterCall) {
+      state.pendingCloudSyncAfterCall = false;
+      firebaseSync?.syncNow({ pushIfChanged: true, silent: true }).catch(() => {});
+    }
     switchView('kidhome');
     showToast('대화 내용이 짧아 리포트를 생략하고 홈으로 돌아왔습니다.');
     return;
@@ -3689,7 +3819,7 @@ async function endCall() {
   }
 
   const addedCards = ingestLessonIntoFsrsDeck({
-    studentId: state.activeStudentId,
+    studentId: callStudentId,
     topicLabel,
     report: reportData,
     whiteboardNotes,
@@ -3698,7 +3828,7 @@ async function endCall() {
   const sessionRecord = {
     id: `sess_${Date.now()}`,
     createdAt: Date.now(),
-    studentId: state.activeStudentId,
+    studentId: callStudentId,
     studentName,
     bookId,
     completedBook,
@@ -3731,11 +3861,12 @@ async function endCall() {
   // Auto-advance curriculum to next uncompleted book when this textbook is finished!
   let advancedToast = '';
   if (isLibraryBook && completedBook) {
-    clearBookPageProgress(state.activeStudentId, bookId);
-    const completedSet = getCompletedBookIdSet(state.activeStudentId, history);
-    const nextBookId = getNextUncompletedBookId(state.activeStudentId, bookId, completedSet);
+    clearBookPageProgress(callStudentId, bookId);
+    const completedSet = getCompletedBookIdSet(callStudentId, history);
+    const nextBookId = getNextUncompletedBookId(callStudentId, bookId, completedSet);
     if (nextBookId && nextBookId !== state.selectedBookId) {
-      state.selectedBookId = nextBookId;
+      if (state.activeStudentId === callStudentId) state.selectedBookId = nextBookId;
+      if (state.profiles[callStudentId]) state.profiles[callStudentId].selectedBookId = nextBookId;
       saveSettings();
       const nextBook = getAllTextbooks().find((b) => b.id === nextBookId);
       if (nextBook) {
@@ -3748,6 +3879,11 @@ async function endCall() {
     recordCurrentBookPageProgress(bookId, lastPageIdx, maxPageIdx);
     saveSettings();
     advancedToast = `📖 ${lastPageIdx + 1}쪽까지 저장했어요! 다음 수업 때 ${lastPageIdx + 1}쪽부터 이어서 진행됩니다.`;
+  }
+
+  if (state.pendingCloudSyncAfterCall) {
+    state.pendingCloudSyncAfterCall = false;
+    firebaseSync?.syncNow({ pushIfChanged: true, silent: true }).catch(() => {});
   }
 
   if (advancedToast) {
@@ -4943,6 +5079,13 @@ function getLocalCloudSnapshot() {
 }
 
 function applyCloudMergedSnapshot(merged) {
+  // Never overwrite active student / textbook / tutor settings mid-call!
+  // Defer cloud merge until the live class finishes so Firebase sync can never jump sessions.
+  if (state.inCall) {
+    state.pendingCloudSyncAfterCall = true;
+    return;
+  }
+
   if (merged.settings && typeof merged.settings === 'object') {
     localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(merged.settings));
   }
@@ -5601,11 +5744,12 @@ async function init() {
     }
   }
 
-  // Warm up the on-device AI voice engine in the background so the first class can use it
+  // Warm up the on-device AI voice engine & 3D avatar assets early in the background so the first class starts fast
   if (state.voiceEngine === 'ai') {
-    const kick = () => preloadVoiceEngine();
-    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(kick, { timeout: 4000 });
-    else setTimeout(kick, 2500);
+    setTimeout(() => preloadVoiceEngine(), 400);
+  }
+  if (state.avatarMode === '3d') {
+    setTimeout(() => preload3dAvatarAssets(), 1200);
   }
 
   if (fbCfg.enabled) {
