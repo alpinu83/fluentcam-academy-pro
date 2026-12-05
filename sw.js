@@ -2,9 +2,10 @@
 // - HTML/JS/CSS: Network-first (instant updates, offline fallback)
 // - Static images/icons/avatars/vendor + AI voice models: Cache-first (fast classroom loading)
 // - Never intercepts Firebase RTDB, Gemini API, GitHub API, SSE, or WebSockets
-const VERSION = 'fc-20261202a';
-const CORE = `${VERSION}-core`;
-const ASSETS = `${VERSION}-assets`;
+const CORE = 'fc-core-20261205a';
+// Stable persistent cache for heavy static models (ONNX voice models, 3D GLB avatars, vendor libs)
+// so routine JS/CSS updates never wipe 60MB+ cached assets on iPad/desktop.
+const ASSETS = 'fc-assets-v1';
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
@@ -20,7 +21,7 @@ self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => !k.startsWith(VERSION)).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== CORE && k !== ASSETS).map((k) => caches.delete(k))))
   );
   self.clients.claim();
 });
