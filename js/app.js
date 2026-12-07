@@ -7,14 +7,15 @@ import {
   buildSystemInstruction,
   pickLessonTargets,
   buildTranscriptionVocabulary,
-} from './tutors.js?v=20261206a';
+} from './tutors.js?v=20261206b';
 import {
   SPEAKING_FOCUS_MODES,
   analyzeConversationSpeaking,
   buildLearnerMemory,
   buildMidCallCoachFeedback,
+  detectTutorRepetitionLoop,
   trackTargetUsage,
-} from './speaking-coach.js?v=20261125b';
+} from './speaking-coach.js?v=20261206b';
 import {
   getAllTextbooks,
   formatSingleTextbookPage,
@@ -255,6 +256,8 @@ const state = {
   refusalRecoveryCount: 0,
   lastRefusalRecoveryAt: 0,
   refusalTriggeredForTurn: false,
+  repeatRescueTimerId: null,
+  lastRepeatRescueAt: 0,
 
   // Live Classroom Metrics & Tools
   studentSpeakingMs: 0,
@@ -1960,7 +1963,15 @@ function keeperOnTutorTurnComplete() {
   if (!k.lastCueAt || k.tutorTurnStartAt - k.lastCueAt > 3000) k.idleLevel = 0;
 }
 
+function clearRepeatRescueTimer() {
+  if (state.repeatRescueTimerId) {
+    clearTimeout(state.repeatRescueTimerId);
+    state.repeatRescueTimerId = null;
+  }
+}
+
 function keeperOnStudentText(text) {
+  clearRepeatRescueTimer();
   const k = state.keeper;
   if (!k) return;
   k.studentTurnText += text;
@@ -1971,6 +1982,7 @@ function keeperOnStudentText(text) {
 }
 
 function keeperOnStudentVoice() {
+  clearRepeatRescueTimer();
   const k = state.keeper;
   if (!k) return;
   const now = Date.now();
@@ -2064,7 +2076,7 @@ function conversationKeeperTick() {
     k.studentEndedAt = now;
     k.stats.unansweredRescues += 1;
     sendKeeperCue(
-      `(Classroom note: ${name} just said "${said.slice(-200)}". Please reply warmly in 1-2 short English sentences, give encouraging feedback, and ask ONE follow-up question.)`,
+      `(Classroom note: ${name} just said "${said.slice(-200)}". Do NOT repeat your previous question—react warmly to what they said, pinpoint ONE specific upgrade with a concrete starter on the whiteboard if needed, or ask ONE fresh follow-up question.)`,
       { forceTurn: true }
     );
     return;
@@ -2744,6 +2756,22 @@ async function startCall() {
         state.audioPlayer?.resetTurnAudioStats();
         state.turnAudibleChunks = 0;
         state.focusGuard?.notifyTurnComplete();
+
+        // Runtime Anti-Repetition Coach: if the tutor repeated essentially the same question after the child already tried answering,
+        // wait 2.4s (canceled instantly if child starts speaking!) and gently nudge the tutor to diagnose & scaffold step-by-step instead.
+        clearRepeatRescueTimer();
+        if (hadTutorText && hadAudibleVoice && state.inCall && !state.isReconnecting) {
+          const rep = detectTutorRepetitionLoop(state.transcript);
+          const now = Date.now();
+          if (rep.isRepeating && now - (state.lastRepeatRescueAt || 0) >= 20000) {
+            state.repeatRescueTimerId = setTimeout(() => {
+              state.repeatRescueTimerId = null;
+              if (!state.inCall || state.isReconnecting || isTutorBusy() || isStudentBusy()) return;
+              state.lastRepeatRescueAt = Date.now();
+              sendTutorCue(`(Classroom note: ${rep.diagnosis})`, { forceTurn: true });
+            }, 2400);
+          }
+        }
 
         if (hadTutorText && !hadAudibleVoice && state.inCall && !state.isReconnecting) {
           const now = Date.now();
@@ -3774,6 +3802,7 @@ async function teardownCallResources() {
   if (state.waveRafId) cancelAnimationFrame(state.waveRafId);
   if (state.keeperTimerId) clearInterval(state.keeperTimerId);
   if (state.tutorEchoHoldTimerId) clearTimeout(state.tutorEchoHoldTimerId);
+  clearRepeatRescueTimer();
   state.keeperTimerId = null;
   state.tutorEchoHoldTimerId = null;
   state.turnTaker = null;

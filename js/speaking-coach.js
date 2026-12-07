@@ -287,10 +287,91 @@ export function trackTargetUsage(transcript = [], targets = []) {
   return { used, remaining };
 }
 
+const REPEAT_STOP_WORDS = new Set([
+  'a', 'an', 'the', 'is', 'are', 'am', 'was', 'were', 'be', 'been', 'to', 'of', 'in', 'on', 'at', 'for', 'with',
+  'and', 'or', 'but', 'so', 'it', 'its', 'this', 'that', 'you', 'your', 'me', 'my', 'we', 'our', 'i', 'do', 'does',
+  'did', 'can', 'could', 'would', 'will', 'please', 'try', 'again', 'now', 'okay', 'ok', 'great', 'good', 'nice',
+  'almost', 'well', 'hey', 'hi', 'hello', 'umm', 'um', 'uh',
+]);
+
+function extractContentWordSet(text = '') {
+  const words = tokenizeEnglishWords(expandContractions(text));
+  const set = new Set();
+  for (const w of words) {
+    const lw = w.toLowerCase();
+    if (lw.length >= 2 && !REPEAT_STOP_WORDS.has(lw)) set.add(lw);
+  }
+  return set;
+}
+
+function extractLastQuestion(text = '') {
+  const parts = String(text || '').match(/[^.!?]*\?/g);
+  return parts && parts.length ? parts[parts.length - 1].trim() : '';
+}
+
+function jaccardSimilarity(setA, setB) {
+  if (!setA.size || !setB.size) return 0;
+  let inter = 0;
+  for (const w of setA) {
+    if (setB.has(w)) inter += 1;
+  }
+  const union = setA.size + setB.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+/**
+ * Detects when the AI tutor repeated essentially the same question back-to-back
+ * even though the child already tried to answer in between, and returns a
+ * diagnostic coaching cue tailored to what the child actually said.
+ */
+export function detectTutorRepetitionLoop(transcript = []) {
+  const clean = (Array.isArray(transcript) ? transcript : []).filter(
+    (t) => t && (t.role === 'user' || t.role === 'tutor') && typeof t.text === 'string' && t.text.trim()
+  );
+  if (clean.length < 3) return { isRepeating: false, similarity: 0, studentReply: '', diagnosis: '' };
+
+  const last = clean[clean.length - 1];
+  const prev = clean[clean.length - 2];
+  const prevTutor = clean[clean.length - 3];
+  if (last.role !== 'tutor' || prev.role !== 'user' || prevTutor.role !== 'tutor') {
+    return { isRepeating: false, similarity: 0, studentReply: '', diagnosis: '' };
+  }
+
+  const studentReply = prev.text.trim();
+  const studentWords = tokenizeEnglishWords(studentReply);
+  if (!studentReply) return { isRepeating: false, similarity: 0, studentReply: '', diagnosis: '' };
+
+  const fullSim = jaccardSimilarity(extractContentWordSet(prevTutor.text), extractContentWordSet(last.text));
+  const qPrev = extractLastQuestion(prevTutor.text);
+  const qLast = extractLastQuestion(last.text);
+  const qSim = qPrev && qLast ? jaccardSimilarity(extractContentWordSet(qPrev), extractContentWordSet(qLast)) : 0;
+  const similarity = Math.max(fullSim, qSim);
+
+  // Also ensure the shared question had meaningful content (>= 2 content words) so generic "Ready?" doesn't false-trigger
+  const sharedContentSize = Math.min(
+    extractContentWordSet(qPrev || prevTutor.text).size,
+    extractContentWordSet(qLast || last.text).size
+  );
+  const isRepeating = sharedContentSize >= 2 && (qSim >= 0.62 || fullSim >= 0.58);
+  if (!isRepeating) {
+    return { isRepeating: false, similarity, studentReply, diagnosis: '' };
+  }
+
+  let diagnosis = '';
+  if (studentWords.length <= 3) {
+    diagnosis = `The student gave a short answer ("${studentReply.slice(0, 80)}"). Do NOT repeat the same question again! Warmly validate their meaning, give a clear fill-in-the-blank sentence frame on write_on_whiteboard, and guide them to say the upgraded sentence once (or a tiny 3-word echo), then move forward!`;
+  } else {
+    diagnosis = `The student already answered ("${studentReply.slice(0, 100)}"). Do NOT repeat your question! Pinpoint ONE specific point to upgrade (verb/tense/preposition/connector) with a short model sentence on write_on_whiteboard, OR praise their effort and ask a BRAND-NEW follow-up question!`;
+  }
+
+  return { isRepeating: true, similarity, studentReply, diagnosis };
+}
+
 export function buildMidCallCoachFeedback(transcript = [], lessonTargets = []) {
   const stats = analyzeConversationSpeaking(transcript);
   const targetUsage = lessonTargets.length ? trackTargetUsage(transcript, lessonTargets) : null;
-  if (stats.studentTurns < 2) {
+  const rep = detectTutorRepetitionLoop(transcript);
+  if (stats.studentTurns < 2 && !rep.isRepeating) {
     return {
       studentTurns: stats.studentTurns,
       coachTip: 'Early in class—keep questions warm, easy to start, and listen patiently.',
@@ -298,9 +379,12 @@ export function buildMidCallCoachFeedback(transcript = [], lessonTargets = []) {
   }
 
   const tips = [];
+  if (rep.isRepeating) {
+    tips.push(`ANTI-REPETITION ALERT: ${rep.diagnosis}`);
+  }
   if (stats.avgWordsPerTurn < 4.5) {
     tips.push(
-      `Student averages ${stats.avgWordsPerTurn} words/turn so far—scaffold fuller sentences with a starter ("Try starting with: 'I think ... because ...'") before moving on.`
+      `Student averages ${stats.avgWordsPerTurn} words/turn so far—diagnose what is missing and scaffold fuller sentences with a concrete starter ("Try starting with: 'I think ... because ...'") instead of repeating the same question.`
     );
   } else if (stats.avgWordsPerTurn >= 8) {
     tips.push(
@@ -332,6 +416,6 @@ export function buildMidCallCoachFeedback(transcript = [], lessonTargets = []) {
     studentQuestionsAsked: stats.questionTurns,
     coachTip:
       tips.join(' ') ||
-      'Great speaking momentum! Keep balancing warm follow-ups with 1-point coaching and transfer questions.',
+      'Great speaking momentum! Keep balancing warm follow-ups with 1-point diagnostic coaching and fresh transfer questions.',
   };
 }
