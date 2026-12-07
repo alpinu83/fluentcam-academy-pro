@@ -7,7 +7,7 @@ import {
   buildSystemInstruction,
   pickLessonTargets,
   buildTranscriptionVocabulary,
-} from './tutors.js?v=20261205a';
+} from './tutors.js?v=20261206a';
 import {
   SPEAKING_FOCUS_MODES,
   analyzeConversationSpeaking,
@@ -23,7 +23,7 @@ import {
   saveCustomAiTextbook,
   deleteCustomAiTextbook,
 } from './textbooks.js?v=20261124d';
-import { GeminiLiveClient, PcmAudioPlayer } from './gemini-live.js?v=20261202a';
+import { GeminiLiveClient, PcmAudioPlayer, isCannedLlmRefusal } from './gemini-live.js?v=20261206a';
 import { Avatar3DController } from './avatar-3d.js?v=20261202a';
 import { buildClassroomToolDeclarations, playRewardChime } from './classroom-tools.js?v=20261202a';
 import { ClassroomWhiteboard } from './whiteboard.js';
@@ -53,7 +53,7 @@ import {
   ClassroomFocusGuard,
   FOCUS_SENSITIVITY_CONFIG,
   formatFocusElapsed,
-} from './focus-guard.js?v=20261202a';
+} from './focus-guard.js?v=20261206a';
 import {
   loadVoiceAI,
   waitForVoiceAI,
@@ -252,6 +252,9 @@ const state = {
   callAudibleChunks: 0,
   turnAudibleChunks: 0,
   lastSilentRecoveryAt: 0,
+  refusalRecoveryCount: 0,
+  lastRefusalRecoveryAt: 0,
+  refusalTriggeredForTurn: false,
 
   // Live Classroom Metrics & Tools
   studentSpeakingMs: 0,
@@ -2019,9 +2022,9 @@ function conversationKeeperTick() {
       k.stats.falseInterruptResumes += 1;
       k.studentEndedAt = 0;
       sendKeeperCue(
-        `[CLASSROOM APP] Background noise cut you off, and ${name} did not actually say anything. Continue naturally from where you stopped${
+        `(Classroom note: Background noise briefly paused your turn, and ${name} has not answered yet. Continue naturally from where you stopped${
           partial ? ` (you were saying: "${partial.slice(-140)}")` : ''
-        }, then finish with your question.`,
+        }, and finish with your question.)`,
         { forceTurn: true }
       );
       return;
@@ -2040,7 +2043,7 @@ function conversationKeeperTick() {
         k.studentEndedAt = now;
         k.stats.unansweredRescues += 1;
         sendKeeperCue(
-          `[CLASSROOM APP] ${name} tried to say something, but it was too quiet or unclear to hear. Warmly ask them to say it again a little louder, and give a short sentence starter.`,
+          `(Classroom note: ${name} tried to say something, but it was too quiet to catch. Warmly ask them to say it again a little louder and offer a short sentence starter.)`,
           { forceTurn: true }
         );
       } else {
@@ -2061,7 +2064,7 @@ function conversationKeeperTick() {
     k.studentEndedAt = now;
     k.stats.unansweredRescues += 1;
     sendKeeperCue(
-      `[CLASSROOM APP] ${name} just said: "${said.slice(-200)}" and you have not answered yet. Respond now as their teacher: react specifically to what they said (praise or gently fix one thing), then continue the lesson with ONE question.`,
+      `(Classroom note: ${name} just said "${said.slice(-200)}". Please reply warmly in 1-2 short English sentences, give encouraging feedback, and ask ONE follow-up question.)`,
       { forceTurn: true }
     );
     return;
@@ -2074,9 +2077,9 @@ function conversationKeeperTick() {
   if (silentMs < KEEPER_IDLE_STEPS_MS[k.idleLevel]) return;
   const lastQ = k.lastTutorText ? ` Your last words were: "${k.lastTutorText.slice(-160)}".` : '';
   const ladder = [
-    `[CLASSROOM APP] ${name} has been quiet for a few seconds after your question.${lastQ} Re-ask it more simply in one short sentence and offer two easy choices ("Is it ... or ...?").`,
-    `[CLASSROOM APP] ${name} is still quiet. Give a sentence starter they can finish (for example "I think ... because ..."), say it slowly, and encourage them warmly. Any answer is OK.`,
-    `[CLASSROOM APP] ${name} is still not answering. Switch to a super-easy, fun mini-question or quick game about today's lesson to get them talking again. Stay upbeat, never scold.`,
+    `(Classroom note: ${name} has been quiet for a few seconds after your question.${lastQ} Re-ask it more simply in one short sentence with two easy choices like "Is it ... or ...?".)`,
+    `(Classroom note: ${name} is still thinking. Give a short sentence starter they can finish like "I think ... because ...", say it slowly, and encourage them warmly.)`,
+    `(Classroom note: ${name} is still quiet. Switch to a super-easy, fun mini-question about today's lesson to get them talking again.)`,
   ];
   k.stats.idleNudges += 1;
   sendKeeperCue(ladder[k.idleLevel], { forceTurn: true });
@@ -2527,6 +2530,9 @@ async function startCall() {
     state.callAudibleChunks = 0;
     state.turnAudibleChunks = 0;
     state.lastSilentRecoveryAt = 0;
+    state.refusalRecoveryCount = 0;
+    state.lastRefusalRecoveryAt = 0;
+    state.refusalTriggeredForTurn = false;
     const setMicTutorSpeakingFlag = (speakingFlag) => {
       state.captureWorkletNode?.port.postMessage({ tutorSpeaking: speakingFlag });
       state.turnTaker?.setTutorSpeaking(speakingFlag);
@@ -2567,7 +2573,7 @@ async function startCall() {
           if (!state.inCall || state.isReconnecting || now - state.lastSilentRecoveryAt < 10000) return;
           state.lastSilentRecoveryAt = now;
           state.liveClient?.sendTextTurn(
-            '[Audio check] Your voice came through silent. Please say your greeting or last sentence aloud right now in 1 short sentence!',
+            '(Classroom note: Your voice came through silent just now. Please say your greeting or question aloud warmly in 1 short English sentence!)',
             { forceTurn: true }
           );
         },
@@ -2686,6 +2692,7 @@ async function startCall() {
     resetConversationKeeper();
     state.liveClient = new GeminiLiveClient({
       onAudioChunk: (b64, sampleRate) => {
+        if (state.refusalTriggeredForTurn) return;
         const audible = state.audioPlayer?.enqueueBase64Pcm(b64, sampleRate);
         if (audible) {
           keeperOnTutorAudio();
@@ -2695,6 +2702,7 @@ async function startCall() {
       onInterrupted: () => {
         keeperOnInterrupted();
         state.tutorTurnActive = false;
+        state.refusalTriggeredForTurn = false;
         state.audioPlayer?.interrupt();
         state.audioPlayer?.resetTurnAudioStats();
         state.turnAudibleChunks = 0;
@@ -2708,9 +2716,26 @@ async function startCall() {
       },
       onOutputTranscription: (text) => {
         state.keeper.tutorTurnText += text;
+        if (state.refusalTriggeredForTurn) return;
+        if (isCannedLlmRefusal(state.keeper.tutorTurnText)) {
+          handleCannedRefusalDetected(state.keeper.tutorTurnText);
+          return;
+        }
         appendOrUpdateTurn('tutor', text);
       },
       onTurnComplete: () => {
+        const tutorTextThisTurn = (state.activeTutorTurn?.text || state.keeper?.tutorTurnText || '').trim();
+        if (state.refusalTriggeredForTurn || isCannedLlmRefusal(tutorTextThisTurn)) {
+          const alreadyTriggered = state.refusalTriggeredForTurn;
+          state.refusalTriggeredForTurn = false;
+          state.tutorTurnActive = false;
+          state.audioPlayer?.resetTurnAudioStats();
+          state.turnAudibleChunks = 0;
+          if (!alreadyTriggered) {
+            handleCannedRefusalDetected(tutorTextThisTurn);
+          }
+          return;
+        }
         const hadTutorText = Boolean(state.activeTutorTurn && state.activeTutorTurn.text.trim().length > 2);
         const hadAudibleVoice = state.turnAudibleChunks > 0;
         state.tutorTurnActive = false;
@@ -2725,7 +2750,7 @@ async function startCall() {
           if (now - state.lastSilentRecoveryAt >= 10000) {
             state.lastSilentRecoveryAt = now;
             state.liveClient?.sendTextTurn(
-              '[Audio check] Your last reply had no sound. Please speak it aloud briefly right now!',
+              '(Classroom note: Your last reply had no sound. Please speak it aloud briefly and warmly right now!)',
               { forceTurn: true }
             );
           }
@@ -2805,6 +2830,7 @@ async function startCall() {
     const openingCue = textbook
       ? `Hi ${tutor.name}! My name is ${studentName}. I have "${textbook.title}" open to Page ${startPageNum}.${resumeNote}${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE easy opening question!`
       : `Hi ${tutor.name}! My name is ${studentName}.${memoryHint} Greet me warmly in 1-2 short sentences and ask ONE fun question to get me speaking English!`;
+    state.activeCallConfig.openingCue = openingCue;
 
     state.avatar3d?.playGesture('handup', 2.0);
     state.liveClient?.sendTextTurn(openingCue, { forceTurn: true });
@@ -3130,7 +3156,7 @@ function buildReconnectContinuityInstruction(baseInstruction, cfg = null) {
     ? buildSystemInstruction({ ...cfg.systemInstructionParams, activePageIdx: state.activeCallPageIdx })
     : baseInstruction;
   const recent = state.transcript
-    .filter((t) => t && t.text && t.text.trim())
+    .filter((t) => t && t.text && t.text.trim() && !(t.role === 'tutor' && isCannedLlmRefusal(t.text)))
     .slice(-16)
     .map((t) => `${t.role === 'user' ? 'Student' : 'Tutor'}: ${t.text.trim()}`)
     .join('\n');
@@ -3242,7 +3268,70 @@ function triggerManualReconnect() {
   scheduleSeamlessReconnect({ code: 1006, reason: 'manual-retry', proactive: false });
 }
 
-function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false, skipHandle = false } = {}) {
+function scrubRefusalFromTranscript() {
+  if (state.activeTutorTurn) {
+    const idx = state.transcript.lastIndexOf(state.activeTutorTurn);
+    if (idx !== -1) state.transcript.splice(idx, 1);
+    state.activeTutorTurn = null;
+  }
+  while (
+    state.transcript.length > 0 &&
+    state.transcript[state.transcript.length - 1]?.role === 'tutor' &&
+    isCannedLlmRefusal(state.transcript[state.transcript.length - 1]?.text)
+  ) {
+    state.transcript.pop();
+  }
+  if (state.keeper) {
+    state.keeper.tutorTurnText = '';
+    if (isCannedLlmRefusal(state.keeper.lastTutorText)) {
+      state.keeper.lastTutorText = '';
+    }
+  }
+  if (state.subtitleMode !== 'hidden' && el.subtitleText) {
+    el.subtitleText.textContent = '선생님 대화를 자연스럽게 이어가는 중...';
+  }
+}
+
+function handleCannedRefusalDetected(refusalText = '') {
+  if (!state.inCall || state.isReconnecting) return;
+  const now = Date.now();
+  if (now - (state.lastRefusalRecoveryAt || 0) < 5500) return;
+
+  console.warn('[FluentCam] Detected Gemini canned LLM refusal lockup, auto-healing session:', refusalText.slice(0, 140));
+  state.refusalTriggeredForTurn = true;
+  state.lastRefusalRecoveryAt = now;
+  state.refusalRecoveryCount = (state.refusalRecoveryCount || 0) + 1;
+
+  // Immediately stop refusal audio and erase the poisoned turn so it never enters history or study reports
+  state.audioPlayer?.interrupt();
+  state.tutorTurnActive = false;
+  scrubRefusalFromTranscript();
+  state.skipResumeHandleOnce = true;
+
+  // 1st refusal: fresh session on current model; 2nd+ refusal: auto-rotate to backup Live model!
+  const shouldRotateModel = state.refusalRecoveryCount >= 2;
+  showToast(
+    shouldRotateModel
+      ? '🔄 AI 응답이 잠시 꼬여서 백업 모델로 자동 전환해 수업을 바로 이어드릴게요!'
+      : '🔄 선생님 응답이 잠시 꼬여서 새 대화로 바로 이어드릴게요!',
+    3600
+  );
+  scheduleSeamlessReconnect({
+    code: 1000,
+    reason: 'refusal-lockup',
+    proactive: true,
+    skipHandle: true,
+    rotateModel: shouldRotateModel,
+  });
+}
+
+function scheduleSeamlessReconnect({
+  code = 1011,
+  reason = '',
+  proactive = false,
+  skipHandle = false,
+  rotateModel = false,
+} = {}) {
   if (!state.inCall || state.isReconnecting || !state.activeCallConfig) return;
 
   finalizeActiveTurns();
@@ -3287,9 +3376,12 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
   if (!proactive) state.reconnectAttempts += 1;
   const attemptNum = state.reconnectAttempts;
 
-  el.callTutorState.textContent = proactive
-    ? '연결 새로고침 중...'
-    : `다시 연결 중... (${attemptNum}/${MAX_ATTEMPTS})`;
+  el.callTutorState.textContent =
+    reason === 'refusal-lockup'
+      ? '대화 복구 중...'
+      : proactive
+        ? '연결 새로고침 중...'
+        : `다시 연결 중... (${attemptNum}/${MAX_ATTEMPTS})`;
   if (!proactive && attemptNum === 1) {
     showToast('🔄 연결이 잠시 흔들려 자동으로 이어서 연결하고 있어요!', 3200);
   }
@@ -3307,13 +3399,14 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
 
     const cfg = state.activeCallConfig;
     const candidates = getOrderedLiveModelCandidates(cfg.model);
-    // Rotate to the backup Free-Tier Live model on the 2nd+ unexpected drop (any error code, not just 1011!)
-    const nextModel =
-      !proactive && attemptNum >= 2
+    // Rotate to the backup Free-Tier Live model on refusal-lockup repeat OR 2nd+ unexpected drop
+    const nextModel = rotateModel
+      ? candidates[Math.max(1, state.refusalRecoveryCount - 1) % candidates.length]
+      : !proactive && attemptNum >= 2
         ? candidates[(attemptNum - 1) % candidates.length]
         : cfg.model;
 
-    // Never reuse a potentially poisoned resumption handle after 1011, 1007, or 1008 server errors;
+    // Never reuse a potentially poisoned resumption handle after 1011, 1007, 1008, or refusal-lockup;
     // reuse handle only for clean proactive goAway rotations and clean 1006 Wi-Fi blips.
     const canReuseHandle = !skipHandle && (proactive || (code === 1006 && attemptNum === 1));
     const handle = canReuseHandle && !state.skipResumeHandleOnce ? getUsableResumptionHandle(nextModel) : null;
@@ -3332,6 +3425,7 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
       cfg.model = nextModel;
       state.isReconnecting = false;
       state.reconnectPaused = false;
+      state.refusalTriggeredForTurn = false;
       el.reconnectPausedBanner?.classList.add('hidden');
       state.turnTaker?.reset(); // a half-finished turn from before the blip is dropped cleanly
       el.callTutorState.textContent = '듣고 있어요';
@@ -3352,9 +3446,26 @@ function scheduleSeamlessReconnect({ code = 1011, reason = '', proactive = false
           2800
         );
       }
-      if ((!proactive || !handle) && state.transcript.length > 0) {
+      if (reason === 'refusal-lockup') {
+        const lastStudent = [...state.transcript].reverse().find((t) => t?.role === 'user' && t.text?.trim());
+        const tutorName = state.activeCallTutor?.name || getSelectedTutor().name;
+        const pageNum = state.activeCallPageIdx + 1;
+        if (lastStudent) {
+          state.liveClient.sendTextTurn(
+            `Hi ${tutorName}, let's keep practicing English on Page ${pageNum}! I just said: "${lastStudent.text.trim().slice(-180)}". Please reply warmly in 1-2 short sentences and ask me a question!`,
+            { forceTurn: true }
+          );
+        } else if (cfg.openingCue) {
+          state.liveClient.sendTextTurn(cfg.openingCue, { forceTurn: true });
+        } else {
+          state.liveClient.sendTextTurn(
+            `Hi ${tutorName}! Let's start our fun English speaking class on Page ${pageNum}. Greet me warmly in 1-2 short sentences and ask me an easy question!`,
+            { forceTurn: true }
+          );
+        }
+      } else if ((!proactive || !handle) && state.transcript.length > 0) {
         state.liveClient.sendTextTurn(
-          '[Connection restored] The connection briefly flickered and is back now. Smile warmly and continue right where we were in 1 short sentence!',
+          '(Classroom note: The connection briefly flickered and is back now. Smile warmly and continue right where we were in 1 short English sentence!)',
           { forceTurn: true }
         );
       }

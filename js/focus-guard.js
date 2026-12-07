@@ -465,7 +465,7 @@ export class ClassroomFocusGuard {
       });
       this._triggerAiNudge(
         'tab_away',
-        `[CLASSROOM MONITOR] ${this.studentName} left the classroom screen for ${sec} seconds and just came back. Warmly yet firmly welcome them back by name in 1 short sentence, remind them to stay on the class screen, and bring them right back to your question.`
+        `(Classroom note: ${this.studentName} just came back to the lesson screen after a ${sec}-second break. Welcome them back warmly by name in 1 short cheerful English sentence and ask an easy question from today's lesson.)`
       );
     }
 
@@ -511,7 +511,7 @@ export class ClassroomFocusGuard {
           this._emitStatus('away_from_cam', '자리 이탈 감지');
           this._triggerAiNudge(
             'away_from_cam',
-            `[CLASSROOM MONITOR] ${this.studentName} stepped away from the camera for ${sec} seconds. Call their name warmly yet firmly in 1 short sentence ("Hey ${this.studentName}, come back to your seat! Ready?") and re-engage them.`
+            `(Classroom note: The lesson app noticed ${this.studentName} took a short ${sec}-second break. Call ${this.studentName} warmly by name in 1 short cheerful English sentence like "Hey ${this.studentName}, ready to jump back in?" and ask an easy 2-choice question from our lesson.)`
           );
         }
         return;
@@ -548,7 +548,7 @@ export class ClassroomFocusGuard {
           this._emitStatus('look_away', '시선 이탈 감지');
           this._triggerAiNudge(
             'look_away',
-            `[CLASSROOM MONITOR] ${this.studentName} has been looking away from class for ${sec} seconds. Catch their attention by name in 1 short playful-but-firm sentence ("Eyes up here, ${this.studentName}!") and ask a quick question.`
+            `(Classroom note: The lesson app noticed ${this.studentName} got a little distracted for ${sec} seconds. Cheerfully call ${this.studentName} by name in 1 short playful English sentence and ask an easy 2-choice question to bring them back to class.)`
           );
         }
       } else {
@@ -587,8 +587,8 @@ export class ClassroomFocusGuard {
 
       const prompt =
         this.consecutiveSilenceAlerts >= 2
-          ? `[CLASSROOM MONITOR] ${this.studentName} has been quiet/unfocused again for ${sec} seconds. Be warm yet firm: call them by name, remind them to focus on class, and give a super-easy 2-choice question for a quick Gold Star!`
-          : `[CLASSROOM MONITOR] ${this.studentName} has been silent for ${sec} seconds after your question. Gently call their name to check focus and offer 2 super-easy choices so they start speaking.`;
+          ? `(Classroom note: ${this.studentName} has been quiet for ${sec} seconds. Cheerfully call them by name and give a super-easy 2-choice English question for a quick Gold Star!)`
+          : `(Classroom note: ${this.studentName} has been quiet for ${sec} seconds after your question. Warmly call their name and offer 2 super-easy English choices so they can answer easily.)`;
 
       this._triggerAiNudge('silence', prompt);
     }

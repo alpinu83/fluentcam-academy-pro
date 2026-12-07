@@ -21,6 +21,26 @@ function base64ToInt16Array(base64) {
   return new Int16Array(bytes.buffer);
 }
 
+const CANNED_LLM_REFUSAL_PATTERNS = [
+  /\b(i['’]?m|i am)\s+(just|only|merely)?\s*a\s+(large\s+)?(language\s+model|text[- ]based\s+ai|ai\s+language\s+model)\b/i,
+  /\bas\s+an?\s+(large\s+)?(language\s+model|ai(\s+language\s+model)?)\b/i,
+  /\blanguage\s+model\b.{0,80}\b(can['’]?t|cannot|unable|don['’]?t\s+have|no\s+ability|not\s+able)\b/i,
+  /\b(can['’]?t|cannot|unable\s+to)\s+help\s+with\s+that\b.{0,80}\b(language\s+model|ai)\b/i,
+  /\b(can['’]?t|cannot|don['’]?t\s+have\s+the\s+ability\s+to|unable\s+to)\s+(see\s+you|access\s+your\s+camera|watch\s+you|view\s+your\s+camera|hear\s+you|speak\s+aloud)\b/i,
+  /언어\s*모델(이라|이기\s*때문에|로서|일\s*뿐).{0,40}(도와드릴|할\s*수\s*없|볼\s*수\s*없)/,
+];
+
+/**
+ * Detects Gemini Live's known canned safety/capability refusal phrases
+ * ("I'm just a language model and can't help with that", etc.) that otherwise
+ * poison and lock the entire WebSocket session in an infinite refusal loop.
+ */
+export function isCannedLlmRefusal(text) {
+  const clean = String(text || '').trim();
+  if (clean.length < 12) return false;
+  return CANNED_LLM_REFUSAL_PATTERNS.some((re) => re.test(clean));
+}
+
 const LEVELER_TARGET_RMS = 0.2; // ~ -14 dBFS clear broadcast speech
 const LEVELER_SPEECH_FLOOR = 0.012; // ~ -38 dBFS: ignore breaths/silence so gain never pumps
 const LEVELER_MIN_GAIN = 0.65;
