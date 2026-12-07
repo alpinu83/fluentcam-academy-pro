@@ -7,7 +7,7 @@ import {
   buildSystemInstruction,
   pickLessonTargets,
   buildTranscriptionVocabulary,
-} from './tutors.js?v=20261206b';
+} from './tutors.js?v=20261207a';
 import {
   SPEAKING_FOCUS_MODES,
   analyzeConversationSpeaking,
@@ -24,7 +24,7 @@ import {
   saveCustomAiTextbook,
   deleteCustomAiTextbook,
 } from './textbooks.js?v=20261124d';
-import { GeminiLiveClient, PcmAudioPlayer, isCannedLlmRefusal } from './gemini-live.js?v=20261206a';
+import { GeminiLiveClient, PcmAudioPlayer, isCannedLlmRefusal } from './gemini-live.js?v=20261207a';
 import { Avatar3DController } from './avatar-3d.js?v=20261202a';
 import { buildClassroomToolDeclarations, playRewardChime } from './classroom-tools.js?v=20261202a';
 import { ClassroomWhiteboard } from './whiteboard.js';
@@ -258,6 +258,10 @@ const state = {
   refusalTriggeredForTurn: false,
   repeatRescueTimerId: null,
   lastRepeatRescueAt: 0,
+  lastSilentToolAt: 0,
+  lastTutorTurnEndedAt: 0,
+  lastRealUserInputAt: 0,
+  suppressGhostTurn: false,
 
   // Live Classroom Metrics & Tools
   studentSpeakingMs: 0,
@@ -1795,6 +1799,7 @@ function flushTutorCues() {
   const items = state.pendingTutorCues.splice(0);
   const forceTurn = items.some((x) => x.forceTurn);
   const text = items.map((x) => x.text).join('\n');
+  markRealUserTurnInput();
   state.liveClient.sendTextTurn(text, { forceTurn });
 }
 
@@ -1804,6 +1809,7 @@ function sendTutorCue(text, { urgent = false, forceTurn = false } = {}) {
   const canSendNow =
     !state.isReconnecting && !state.waitingForNetwork && state.liveClient.isOpen() && (urgent || !busy);
   if (canSendNow && state.pendingTutorCues.length === 0) {
+    markRealUserTurnInput();
     state.liveClient.sendTextTurn(text, { forceTurn });
     return;
   }
@@ -1963,6 +1969,11 @@ function keeperOnTutorTurnComplete() {
   if (!k.lastCueAt || k.tutorTurnStartAt - k.lastCueAt > 3000) k.idleLevel = 0;
 }
 
+function markRealUserTurnInput() {
+  state.lastRealUserInputAt = Date.now();
+  state.suppressGhostTurn = false;
+}
+
 function clearRepeatRescueTimer() {
   if (state.repeatRescueTimerId) {
     clearTimeout(state.repeatRescueTimerId);
@@ -1972,6 +1983,7 @@ function clearRepeatRescueTimer() {
 
 function keeperOnStudentText(text) {
   clearRepeatRescueTimer();
+  markRealUserTurnInput();
   const k = state.keeper;
   if (!k) return;
   k.studentTurnText += text;
@@ -1983,6 +1995,7 @@ function keeperOnStudentText(text) {
 
 function keeperOnStudentVoice() {
   clearRepeatRescueTimer();
+  markRealUserTurnInput();
   const k = state.keeper;
   if (!k) return;
   const now = Date.now();
@@ -2123,6 +2136,8 @@ async function handleGeminiToolCall(fnCall) {
     state.activeCallPageIdx = targetIdx;
     renderActiveCallBookPage({ notifyTutor: false });
     showToast(`선생님이 교재를 ${targetIdx + 1}쪽으로 넘겼어요!`);
+    // Turning the page intentionally expects the tutor to introduce the new page
+    markRealUserTurnInput();
     return {
       ok: true,
       scheduling: 'WHEN_IDLE',
@@ -2134,37 +2149,57 @@ async function handleGeminiToolCall(fnCall) {
   }
 
   if (name === 'award_gold_star') {
+    state.lastSilentToolAt = Date.now();
     triggerGoldStar(args.reason || '정말 잘했어요!');
-    return { ok: true, totalSessionStars: state.sessionStarsEarned, ...(coachNote ? { coachNote } : {}) };
+    return {
+      ok: true,
+      scheduling: 'SILENT',
+      totalSessionStars: state.sessionStarsEarned,
+      ...(coachNote ? { coachNote } : {}),
+    };
   }
 
   if (name === 'write_on_whiteboard') {
+    state.lastSilentToolAt = Date.now();
     showChalkboardNote(args.englishSentence || '', args.koreanTip || '');
-    return { ok: true, displayed: true, ...(coachNote ? { coachNote } : {}) };
+    return {
+      ok: true,
+      displayed: true,
+      scheduling: 'SILENT',
+      studentHasNotSpokenYet: true,
+    };
   }
 
   if (name === 'show_pop_quiz') {
+    state.lastSilentToolAt = Date.now();
     showPopQuiz(args);
-    return { ok: true, quizDisplayed: true };
+    return {
+      ok: true,
+      quizDisplayed: true,
+      scheduling: 'SILENT',
+      studentHasNotSpokenYet: true,
+    };
   }
 
   if (name === 'set_tutor_expression') {
+    state.lastSilentToolAt = Date.now();
     if (args.mood) state.avatar3d?.setMood(args.mood);
     if (args.gesture && args.gesture !== 'none') state.avatar3d?.playGesture(args.gesture, 2.5);
-    return { ok: true };
+    return { ok: true, scheduling: 'SILENT' };
   }
 
   if (name === 'adjust_speaking_pace') {
+    state.lastSilentToolAt = Date.now();
     const nextPace = SPEAKING_PACES[args.pace] ? args.pace : 'slow';
     updateCallPaceUI(nextPace);
     showToast(
       args.reason || `선생님이 말하는 속도를 [${SPEAKING_PACES[nextPace].label}]로 자동 조절했어요!`,
       3400
     );
-    return { ok: true, activePace: nextPace };
+    return { ok: true, scheduling: 'SILENT', activePace: nextPace };
   }
 
-  return { ok: true };
+  return { ok: true, scheduling: 'SILENT' };
 }
 
 // ==================== DEVICE PREVIEW (IN PARENT SYSTEM TAB) ====================
@@ -2545,6 +2580,10 @@ async function startCall() {
     state.refusalRecoveryCount = 0;
     state.lastRefusalRecoveryAt = 0;
     state.refusalTriggeredForTurn = false;
+    state.lastSilentToolAt = 0;
+    state.lastTutorTurnEndedAt = 0;
+    state.lastRealUserInputAt = Date.now();
+    state.suppressGhostTurn = false;
     const setMicTutorSpeakingFlag = (speakingFlag) => {
       state.captureWorkletNode?.port.postMessage({ tutorSpeaking: speakingFlag });
       state.turnTaker?.setTutorSpeaking(speakingFlag);
@@ -2559,11 +2598,11 @@ async function startCall() {
         if (isSpeaking) {
           setMicTutorSpeakingFlag(true);
         } else if (useStableAudio) {
-          // Keep mic echo guard held 280ms after teacher finishes so room reverb never leaks back
+          // Keep mic echo guard held 400ms after teacher finishes so tablet speaker reverb never triggers a fake user turn
           state.tutorEchoHoldTimerId = setTimeout(() => {
             state.tutorEchoHoldTimerId = null;
             if (!state.audioPlayer?.isSpeaking) setMicTutorSpeakingFlag(false);
-          }, 280);
+          }, 400);
         } else {
           setMicTutorSpeakingFlag(false);
         }
@@ -2702,9 +2741,26 @@ async function startCall() {
     };
 
     resetConversationKeeper();
+    const shouldSuppressUnpromptedGhostTurn = () => {
+      if (state.suppressGhostTurn) return true;
+      // Only inspect the very start of a brand-new tutor turn
+      if (state.tutorTurnActive || state.turnAudibleChunks > 0 || state.activeTutorTurn) return false;
+      const now = Date.now();
+      const hadSilentToolRecently = state.lastSilentToolAt > 0 && now - state.lastSilentToolAt < 6500;
+      const tutorAlreadyFinishedAndNoUserInputSince =
+        state.lastTutorTurnEndedAt > 0 && state.lastTutorTurnEndedAt >= state.lastRealUserInputAt;
+      if (hadSilentToolRecently && tutorAlreadyFinishedAndNoUserInputSince) {
+        state.suppressGhostTurn = true;
+        console.warn('[FluentCam] Suppressed unprompted post-tool ghost tutor turn (waiting for student reply)');
+        return true;
+      }
+      return false;
+    };
+
     state.liveClient = new GeminiLiveClient({
+      onClientInputSent: () => markRealUserTurnInput(),
       onAudioChunk: (b64, sampleRate) => {
-        if (state.refusalTriggeredForTurn) return;
+        if (state.refusalTriggeredForTurn || shouldSuppressUnpromptedGhostTurn()) return;
         const audible = state.audioPlayer?.enqueueBase64Pcm(b64, sampleRate);
         if (audible) {
           keeperOnTutorAudio();
@@ -2715,6 +2771,7 @@ async function startCall() {
         keeperOnInterrupted();
         state.tutorTurnActive = false;
         state.refusalTriggeredForTurn = false;
+        state.suppressGhostTurn = false;
         state.audioPlayer?.interrupt();
         state.audioPlayer?.resetTurnAudioStats();
         state.turnAudibleChunks = 0;
@@ -2727,8 +2784,8 @@ async function startCall() {
         state.focusGuard?.notifyStudentActivity();
       },
       onOutputTranscription: (text) => {
+        if (state.refusalTriggeredForTurn || shouldSuppressUnpromptedGhostTurn()) return;
         state.keeper.tutorTurnText += text;
-        if (state.refusalTriggeredForTurn) return;
         if (isCannedLlmRefusal(state.keeper.tutorTurnText)) {
           handleCannedRefusalDetected(state.keeper.tutorTurnText);
           return;
@@ -2736,6 +2793,15 @@ async function startCall() {
         appendOrUpdateTurn('tutor', text);
       },
       onTurnComplete: () => {
+        if (state.suppressGhostTurn) {
+          // Silently discard the unprompted post-tool ghost turn and keep waiting for the child's real voice
+          state.suppressGhostTurn = false;
+          state.tutorTurnActive = false;
+          state.audioPlayer?.resetTurnAudioStats();
+          state.turnAudibleChunks = 0;
+          if (state.keeper) state.keeper.tutorTurnText = '';
+          return;
+        }
         const tutorTextThisTurn = (state.activeTutorTurn?.text || state.keeper?.tutorTurnText || '').trim();
         if (state.refusalTriggeredForTurn || isCannedLlmRefusal(tutorTextThisTurn)) {
           const alreadyTriggered = state.refusalTriggeredForTurn;
@@ -2751,6 +2817,9 @@ async function startCall() {
         const hadTutorText = Boolean(state.activeTutorTurn && state.activeTutorTurn.text.trim().length > 2);
         const hadAudibleVoice = state.turnAudibleChunks > 0;
         state.tutorTurnActive = false;
+        if (hadTutorText || hadAudibleVoice) {
+          state.lastTutorTurnEndedAt = Date.now();
+        }
         keeperOnTutorTurnComplete();
         finalizeActiveTurns();
         state.audioPlayer?.resetTurnAudioStats();
@@ -3123,10 +3192,23 @@ function getOrderedLiveModelCandidates(preferredModel) {
   return [...new Set(list.filter(Boolean))];
 }
 
+function modelUsesNonBlockingTools(model) {
+  const m = String(model || '');
+  return /^gemini-(3\.8|4)/.test(m);
+}
+
+function modelSupportsToolScheduling(model) {
+  const m = String(model || '');
+  // Official Gemini Live matrix:
+  // - gemini-3.8-live & gemini-4-live (default/minimal): NON_BLOCKING + supports FunctionResponse.scheduling (SILENT/WHEN_IDLE)
+  // - gemini-3.8-live-extended-thinking: NON_BLOCKING ONLY, rejects scheduling with 1007 -> omit scheduling
+  // - gemini-3.1-flash-live-preview: synchronous BLOCKING only -> omit behavior & scheduling
+  return /^gemini-(3\.8|4)/.test(m) && !/extended-thinking/.test(m);
+}
+
 function toolsForModel(tools, model) {
   if (!Array.isArray(tools) || tools.length === 0) return tools;
-  if (!/extended-thinking/.test(model)) return tools;
-  // Extended Thinking only accepts asynchronous (NON_BLOCKING) function declarations
+  if (!modelUsesNonBlockingTools(model)) return tools;
   return tools.map((t) =>
     Array.isArray(t.functionDeclarations)
       ? { functionDeclarations: t.functionDeclarations.map((fd) => ({ ...fd, behavior: 'NON_BLOCKING' })) }
@@ -3149,7 +3231,8 @@ function buildConnectArgs(cfg, model, { systemInstruction = null, resumptionHand
     silenceDurationMs: cfg.silenceDurationMs,
     resumptionHandle,
     customVocabulary: modelSupportsCustomVocabulary(model) && !cfg.vocabRejected ? cfg.customVocabulary || [] : [],
-    nonBlockingTools: /extended-thinking/.test(model),
+    nonBlockingTools: modelUsesNonBlockingTools(model),
+    supportsToolScheduling: modelSupportsToolScheduling(model),
     manualActivity: Boolean(cfg.manualActivity),
   };
 }

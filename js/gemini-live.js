@@ -382,6 +382,7 @@ export class GeminiLiveClient {
     this.resumptionUpdatedAt = 0;
     this.resumptionModel = '';
     this.nonBlockingTools = false;
+    this.supportsToolScheduling = false;
   }
 
   isOpen() {
@@ -399,6 +400,7 @@ export class GeminiLiveClient {
     resumptionHandle = null,
     customVocabulary = [],
     nonBlockingTools = false,
+    supportsToolScheduling = false,
     manualActivity = false,
   }) {
     return new Promise((resolve, reject) => {
@@ -418,6 +420,7 @@ export class GeminiLiveClient {
       this.isSetupComplete = false;
       this.activeModel = String(model || '').replace(/^models\//, '');
       this.nonBlockingTools = Boolean(nonBlockingTools);
+      this.supportsToolScheduling = Boolean(supportsToolScheduling);
       this.manualActivity = Boolean(manualActivity);
       this.activityOpen = false;
 
@@ -563,18 +566,24 @@ export class GeminiLiveClient {
                 } catch (toolErr) {
                   result = { ok: false, error: toolErr.message };
                 }
-                if (this.nonBlockingTools) {
-                  // NON_BLOCKING tools (required by extended-thinking): never interrupt the tutor mid-sentence
-                  result = { scheduling: 'SILENT', ...result };
-                } else if (result && 'scheduling' in result) {
+                const requestedScheduling =
+                  result && typeof result.scheduling === 'string' ? result.scheduling : null;
+                let cleanResponse = result;
+                if (result && 'scheduling' in result) {
                   const { scheduling, ...rest } = result;
-                  result = rest;
+                  cleanResponse = rest;
                 }
-                responses.push({
+                const fnResp = {
                   id: fnCall.id,
                   name: fnCall.name,
-                  response: result,
-                });
+                  response: cleanResponse,
+                };
+                if (this.supportsToolScheduling) {
+                  // Gemini 3.8 Live defaults omitted scheduling to WHEN_IDLE (forcing an extra spoken turn!).
+                  // Explicitly set SILENT on FunctionResponse.scheduling unless a tool (e.g. turn_textbook_page) asks for WHEN_IDLE.
+                  fnResp.scheduling = requestedScheduling || 'SILENT';
+                }
+                responses.push(fnResp);
               }
               this.sendToolResponses(responses);
             }
@@ -695,6 +704,7 @@ export class GeminiLiveClient {
     if (!this.manualActivity || this.activityOpen || !this.isSetupComplete) return;
     if (this._safeSend({ realtimeInput: { activityStart: {} } })) {
       this.activityOpen = true;
+      this.callbacks.onClientInputSent?.();
     }
   }
 
@@ -730,6 +740,7 @@ export class GeminiLiveClient {
 
   sendTextTurn(text, { forceTurn = false } = {}) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSetupComplete) return;
+    this.callbacks.onClientInputSent?.();
     // CRITICAL: When automaticActivityDetection is disabled (manualActivity=true for Silero VAD + Smart Turn),
     // Google Live API does NOT treat bare realtimeInput.text as user activity (so opening greetings & cues
     // sit silently until the child speaks!). Likewise, opening greetings / stuck-turn rescues with forceTurn=true
