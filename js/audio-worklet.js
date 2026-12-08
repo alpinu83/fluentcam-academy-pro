@@ -15,6 +15,8 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     this.outIndex = 0;
     this.resamplePhase = 0;
     this.prevSample = 0;
+    this.resampleAccum = 0;
+    this.resampleCount = 0;
 
     // 1st-order high-pass filter (~120 Hz cutoff) to remove AC hum & desk thumps
     const dt = 1 / sampleRate;
@@ -23,12 +25,35 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     this.hpPrevX = 0;
     this.hpPrevY = 0;
 
+    // 2nd-order Butterworth anti-aliasing low-pass filter (~7200 Hz) before 16kHz downsampling.
+    // Prevents high-frequency child sibilants (s/sh/th/f/t above 8kHz) from aliasing into speech mud.
+    this.useAntiAlias = sampleRate > 16500;
+    if (this.useAntiAlias) {
+      const fc = Math.min(7200, sampleRate * 0.42);
+      const w0 = (2 * Math.PI * fc) / sampleRate;
+      const cosW0 = Math.cos(w0);
+      const alpha = Math.sin(w0) / (2 * Math.SQRT1_2); // Butterworth Q = 0.7071
+      const a0 = 1 + alpha;
+      this.lpB0 = ((1 - cosW0) / 2) / a0;
+      this.lpB1 = (1 - cosW0) / a0;
+      this.lpB2 = ((1 - cosW0) / 2) / a0;
+      this.lpA1 = (-2 * cosW0) / a0;
+      this.lpA2 = (1 - alpha) / a0;
+      this.lpX1 = 0;
+      this.lpX2 = 0;
+      this.lpY1 = 0;
+      this.lpY2 = 0;
+    }
+
     // Controls
     this.muted = false;
     this.pttMode = false;
     this.pttPressed = false;
     this.tutorSpeaking = false;
     this.softwareEchoGuard = false;
+    this.adaptiveGain = false; // Speech-only software AGC (enabled when OS AGC is off in stable audio mode)
+    this.agcGain = 1.15;
+    this.agcNoiseFloor = 0.006;
     this.sensitivity = 'medium'; // 'low' | 'medium' | 'high'
     this.turnWaitMs = 2400; // Wait time before ending child's turn (default: patient 2.4s)
 
@@ -48,6 +73,10 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
       if (typeof d.muted === 'boolean') this.muted = d.muted;
       if (typeof d.rawMode === 'boolean') this.rawMode = d.rawMode;
       if (typeof d.softwareEchoGuard === 'boolean') this.softwareEchoGuard = d.softwareEchoGuard;
+      if (typeof d.adaptiveGain === 'boolean') {
+        this.adaptiveGain = d.adaptiveGain;
+        if (!this.adaptiveGain) this.agcGain = 1.0;
+      }
       if (typeof d.pttMode === 'boolean') {
         this.pttMode = d.pttMode;
         this.gateOpen = false;
@@ -122,6 +151,46 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     };
   }
 
+  _applyAdaptiveGain(int16Chunk, rawRms, zcr) {
+    if (!this.adaptiveGain) return { chunk: int16Chunk, rms: rawRms };
+
+    if (!this.tutorSpeaking && rawRms < Math.max(0.025, this.agcNoiseFloor * 1.9)) {
+      this.agcNoiseFloor = Math.max(0.002, Math.min(0.03, this.agcNoiseFloor * 0.94 + rawRms * 0.06));
+    }
+
+    const isVoice =
+      !this.tutorSpeaking &&
+      rawRms > Math.max(0.011, this.agcNoiseFloor * 2.15) &&
+      zcr >= 0.018 &&
+      zcr <= 0.45;
+
+    if (isVoice) {
+      const desired = Math.max(0.75, Math.min(3.2, 0.11 / Math.max(0.01, rawRms)));
+      const alpha = desired < this.agcGain ? 0.35 : 0.22;
+      this.agcGain += (desired - this.agcGain) * alpha;
+    } else {
+      // Gently relax toward neutral during quiet frames so silence never stays pumped
+      this.agcGain += (1.15 - this.agcGain) * 0.04;
+    }
+
+    const appliedGain = isVoice ? this.agcGain : Math.min(this.agcGain, 1.35);
+    if (Math.abs(appliedGain - 1.0) < 0.02) {
+      return { chunk: int16Chunk, rms: rawRms };
+    }
+
+    const out = new Int16Array(int16Chunk.length);
+    let sumSq = 0;
+    for (let i = 0; i < int16Chunk.length; i++) {
+      let s = (int16Chunk[i] / 32768) * appliedGain;
+      // Soft knee limiter above 0.85 prevents digital clipping on sudden loud words
+      if (s > 0.85) s = 0.85 + 0.15 * Math.tanh((s - 0.85) / 0.15);
+      else if (s < -0.85) s = -0.85 + 0.15 * Math.tanh((s + 0.85) / 0.15);
+      sumSq += s * s;
+      out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+    }
+    return { chunk: out, rms: Math.sqrt(sumSq / out.length) };
+  }
+
   _emitChunk(int16Chunk) {
     // Analyze filtered 16kHz speech chunk (RMS + Zero-Crossing Rate)
     let sumSq = 0;
@@ -136,17 +205,27 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
         prevSign = sign;
       }
     }
-    const rms = Math.sqrt(sumSq / int16Chunk.length);
+    const rawRms = Math.sqrt(sumSq / int16Chunk.length);
     const zcr = zeroCrossings / int16Chunk.length; // human speech typically 0.02 .. 0.38
 
-    // AI voice engine: no loudness gate here; the main thread runs Silero VAD + Smart Turn.
+    // AI voice engine: apply speech-only adaptive leveling so soft child voices stay clear for Silero + Gemini.
     // While muted or holding software echo guard during tutor speech, forward silence cleanly.
     if (this.rawMode && !this.pttMode) {
       const suppress = this.muted || (this.softwareEchoGuard && this.tutorSpeaking);
-      const copy = suppress ? new Int16Array(int16Chunk.length) : int16Chunk.slice(0);
-      this.port.postMessage({ type: 'raw', buffer: copy.buffer, rms: suppress ? 0 : rms }, [copy.buffer]);
+      if (suppress) {
+        const silent = new Int16Array(int16Chunk.length);
+        this.port.postMessage({ type: 'raw', buffer: silent.buffer, rms: 0 }, [silent.buffer]);
+        return;
+      }
+      const leveled = this._applyAdaptiveGain(int16Chunk, rawRms, zcr);
+      const copy = leveled.chunk === int16Chunk ? int16Chunk.slice(0) : leveled.chunk;
+      this.port.postMessage({ type: 'raw', buffer: copy.buffer, rms: leveled.rms }, [copy.buffer]);
       return;
     }
+
+    const leveled = this._applyAdaptiveGain(int16Chunk, rawRms, zcr);
+    const rms = leveled.rms;
+    int16Chunk = leveled.chunk;
 
     if (this.muted) {
       this.gateOpen = false;
@@ -261,43 +340,77 @@ class Pcm16kCaptureProcessor extends AudioWorkletProcessor {
     }
 
     const raw = input[0];
-    // Apply 120Hz high-pass filter to remove low-frequency hum & desk bumps
-    const filtered = new Float32Array(raw.length);
-    let prevX = this.hpPrevX;
-    let prevY = this.hpPrevY;
-    const a = this.hpAlpha;
+    // 1. Apply 120Hz high-pass filter (removes AC hum & desk bumps)
+    // 2. Apply 7.2kHz Butterworth anti-aliasing low-pass filter (preserves English consonants s/sh/th/f/t cleanly)
+    // 3. Fractional area-averaging (box) downsampler -> 16000 Hz Int16 PCM (eliminates aliasing & phase drift)
+    let hpPrevX = this.hpPrevX;
+    let hpPrevY = this.hpPrevY;
+    const hpA = this.hpAlpha;
+
+    const useAA = this.useAntiAlias;
+    let lpX1 = this.lpX1;
+    let lpX2 = this.lpX2;
+    let lpY1 = this.lpY1;
+    let lpY2 = this.lpY2;
+    const b0 = this.lpB0;
+    const b1 = this.lpB1;
+    const b2 = this.lpB2;
+    const a1 = this.lpA1;
+    const a2 = this.lpA2;
+
+    const ratio = this.ratio;
+    let accum = this.resampleAccum;
+    let phase = this.resamplePhase;
+
     for (let i = 0; i < raw.length; i++) {
       const x = raw[i];
-      const y = a * (prevY + x - prevX);
-      filtered[i] = y;
-      prevX = x;
-      prevY = y;
-    }
-    this.hpPrevX = prevX;
-    this.hpPrevY = prevY;
+      const hp = hpA * (hpPrevY + x - hpPrevX);
+      hpPrevX = x;
+      hpPrevY = hp;
 
-    // Resample native rate -> 16000 Hz Int16 PCM
-    let pos = this.resamplePhase;
-    while (pos < filtered.length) {
-      const idx = Math.floor(pos);
-      const frac = pos - idx;
-      const s0 = idx === 0 && pos < 1 ? this.prevSample : filtered[idx];
-      const s1 = idx + 1 < filtered.length ? filtered[idx + 1] : filtered[idx];
-      const interpolated = s0 + (s1 - s0) * frac;
-
-      const clamped = Math.max(-1, Math.min(1, interpolated));
-      this.outBuffer[this.outIndex++] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-
-      if (this.outIndex >= this.chunkSamples) {
-        this._emitChunk(this.outBuffer);
-        this.outIndex = 0;
+      let s = hp;
+      if (useAA) {
+        s = b0 * hp + b1 * lpX1 + b2 * lpX2 - a1 * lpY1 - a2 * lpY2;
+        lpX2 = lpX1;
+        lpX1 = hp;
+        lpY2 = lpY1;
+        lpY1 = s;
       }
 
-      pos += this.ratio;
+      let remaining = 1.0;
+      while (remaining > 0) {
+        const space = ratio - phase;
+        if (remaining < space) {
+          accum += s * remaining;
+          phase += remaining;
+          remaining = 0;
+        } else {
+          accum += s * space;
+          const avg = accum / ratio;
+          const clamped = Math.max(-1, Math.min(1, avg));
+          this.outBuffer[this.outIndex++] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+
+          if (this.outIndex >= this.chunkSamples) {
+            this._emitChunk(this.outBuffer);
+            this.outIndex = 0;
+          }
+          accum = 0;
+          phase = 0;
+          remaining -= space;
+        }
+      }
     }
 
-    this.prevSample = filtered[filtered.length - 1];
-    this.resamplePhase = pos - filtered.length;
+    this.hpPrevX = hpPrevX;
+    this.hpPrevY = hpPrevY;
+    if (useAA) {
+      this.lpX1 = lpX1;
+      this.lpX2 = lpX2;
+      this.lpY1 = lpY1;
+      this.lpY2 = lpY2;
+    }
+    this.resampleAccum = accum;
+    this.resamplePhase = phase;
 
     return true;
   }

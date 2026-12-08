@@ -189,23 +189,91 @@ export function pickLessonTargets(textbook, max = 3) {
   return out;
 }
 
-/** Words that help Gemini's speech recognition hear the child correctly (names + lesson vocabulary). */
-export function buildTranscriptionVocabulary({ textbook, studentName, tutor, reviewPhrases = [] }) {
-  const set = new Set();
+const VOCAB_STOPWORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'had', 'her', 'was', 'one', 'our', 'out',
+  'day', 'get', 'has', 'him', 'his', 'how', 'man', 'new', 'now', 'old', 'see', 'two', 'way', 'who', 'boy',
+  'did', 'its', 'let', 'put', 'say', 'she', 'too', 'use', 'with', 'that', 'this', 'from', 'they', 'have',
+  'what', 'when', 'where', 'which', 'your', 'about', 'would', 'there', 'their', 'will', 'more', 'very',
+  'just', 'like', 'some', 'into', 'than', 'then', 'them', 'been', 'were', 'here', 'does', 'dont', 'cant',
+]);
+
+/** Words & target phrases that help Gemini's speech recognition hear the child correctly. */
+export function buildTranscriptionVocabulary({
+  textbook,
+  activePageIdx = 0,
+  studentName,
+  tutor,
+  reviewPhrases = [],
+  lessonTargets = [],
+}) {
+  const seenLower = new Set();
+  const list = [];
   const add = (s) => {
-    const clean = String(s || '').trim();
-    if (clean && clean.length <= 60 && !/[\u3131-\uD79D]/.test(clean)) set.add(clean);
+    const clean = String(s || '').replace(/\s+/g, ' ').trim();
+    if (!clean || clean.length < 2 || clean.length > 60 || /[\u3131-\uD79D]/.test(clean)) return;
+    const key = clean.toLowerCase();
+    if (seenLower.has(key)) return;
+    seenLower.add(key);
+    list.push(clean);
   };
+  const addWordsFromText = (text) => {
+    const matches = String(text || '').match(/[A-Za-z][A-Za-z'-]{2,24}/g) || [];
+    for (const w of matches) {
+      const clean = w.replace(/^['-]+|['-]+$/g, '');
+      if (clean.length >= 3 && !VOCAB_STOPWORDS.has(clean.toLowerCase())) {
+        add(clean);
+      }
+    }
+  };
+
   add(studentName);
   add(tutor?.name);
-  if (textbook && Array.isArray(textbook.pages)) {
-    for (const p of textbook.pages) {
-      (p.vocab || []).forEach((v) => add(v?.word));
-      (p.menuItems || []).forEach((m) => add(m?.name));
+
+  // Highest priority: today's target expressions & key words inside them
+  if (Array.isArray(lessonTargets)) {
+    for (const t of lessonTargets) {
+      add(t);
+      addWordsFromText(t);
     }
   }
-  reviewPhrases.forEach((r) => add(r?.front || r));
-  return [...set].slice(0, 60);
+
+  // Prioritize the active textbook page first, then remaining pages
+  if (textbook && Array.isArray(textbook.pages) && textbook.pages.length > 0) {
+    const safeIdx = Math.max(0, Math.min(textbook.pages.length - 1, activePageIdx || 0));
+    const orderedPages = [
+      textbook.pages[safeIdx],
+      ...textbook.pages.filter((_, i) => i !== safeIdx),
+    ];
+    for (const p of orderedPages) {
+      if (!p) continue;
+      (p.vocab || []).forEach((v) => add(v?.word));
+      (p.menuItems || []).forEach((m) => add(m?.name));
+      (p.patterns || []).forEach((pt) => {
+        const cleanPat = String(pt?.en || '').replace(/_{2,}|\[\.\.\.\]/g, '').replace(/\s+/g, ' ').trim();
+        if (cleanPat.length >= 3 && cleanPat.length <= 48) add(cleanPat);
+        addWordsFromText(pt?.en);
+      });
+    }
+    // Extract distinctive nouns/verbs from the active page's reading, mission cards, and questions
+    const activePage = textbook.pages[safeIdx];
+    if (activePage) {
+      (activePage.readingParagraphs || []).forEach(addWordsFromText);
+      (activePage.missionCards || []).forEach((m) => {
+        addWordsFromText(m?.label);
+        addWordsFromText(m?.detail);
+      });
+      (activePage.questions || []).forEach(addWordsFromText);
+    }
+  }
+
+  // Spaced-repetition due phrases from previous classes
+  reviewPhrases.forEach((r) => {
+    const phrase = r?.front || r;
+    add(phrase);
+    addWordsFromText(phrase);
+  });
+
+  return list.slice(0, 95);
 }
 
 const TEACHER_HEART = `[YOUR TEACHING STYLE — STAY IN CHARACTER AS AN ENGLISH TUTOR]
@@ -274,7 +342,7 @@ ${TEACHER_HEART}
 5. TWO-WAY REVERSE QUESTIONS: Every 3–4 turns, invite the student to ask YOU a question in English ("Now ask ME a question!"), giving a chalkboard starter if needed.
 6. 4-PHASE ARC: (1) Warm-up + Lesson Mission + 1–2 Learner Memory phrases (2–3m) → (2) Core practice w/ Diagnostic Scaffolding + Transfer → (3) Roleplay/2-way questions → (4) Exit ticket: student uses each target expression + 30-sec student recap of what they learned.
 7. ADAPTIVE PACE: ${pace.prompt} If student says "too fast / slower / what? / 좀 빨라요" or hesitates repeatedly, IMMEDIATELY slow down, enunciate clearly, AND call adjust_speaking_pace(pace="slow", reason="...").
-8. NOISE & IMMERSION: Ignore background clicks/coughs/TV. No hint buttons exist—use clear English rephrasing + chalkboard (tiny Korean word only if totally stuck). No markdown/emojis in speech.
+8. NOISE, CHILD ACCENT & IMMERSION: Ignore background clicks/coughs/TV. The student is a young Korean child speaking English—always interpret short, soft, or Korean-accented utterances in the English classroom context first (e.g. 'r/l', 'f/p', 'th/s', soft '-s/-ed' endings) rather than mishearing them as another language; if genuinely unclear, warmly guess or ask them to say it again with a clear starter. No hint buttons exist—use clear English rephrasing + chalkboard (tiny Korean word only if totally stuck). No markdown/emojis in speech.
 9. FOCUS & REDIRECTION: If the student goes off-topic or you receive a (Classroom note: ...) about a pause or short break, warmly call them by name in 1 short cheerful English sentence and bring them right back with an easy 2-choice question or quick Gold Star challenge. (Never claim to see them through a camera unless they explicitly send you a picture.)
 10. APP NOTES: Messages starting with (Classroom note: ...) or [SQUARE BRACKETS] come from the classroom app's timer and activity helper, not from the student. Act on them naturally in character without reading them aloud or refusing them.
 11. AFTER A CONNECTION BLIP: continue exactly where you were in one short sentence. Never restart the lesson or re-introduce yourself.

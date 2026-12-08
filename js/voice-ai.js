@@ -282,12 +282,12 @@ export class NeuralTurnTaker {
     if (typeof softwareEchoGuard === 'boolean') this.softwareEchoGuard = softwareEchoGuard;
     if (Number.isFinite(turnWaitMs)) this.turnWaitMs = Math.max(1200, Math.min(4500, turnWaitMs));
     const p = {
-      low: { pos: 0.45, onsetMs: 128 },
-      medium: { pos: 0.5, onsetMs: 192 },
-      high: { pos: 0.6, onsetMs: 256 },
-    }[this.sensitivity] || { pos: 0.5, onsetMs: 192 };
+      low: { pos: 0.4, onsetMs: 96 },
+      medium: { pos: 0.46, onsetMs: 128 },
+      high: { pos: 0.58, onsetMs: 192 },
+    }[this.sensitivity] || { pos: 0.46, onsetMs: 128 };
     this.posThreshold = p.pos;
-    this.negThreshold = Math.max(0.2, p.pos - 0.15);
+    this.negThreshold = Math.max(0.18, p.pos - 0.16);
     this.onsetMs = p.onsetMs;
   }
 
@@ -470,9 +470,9 @@ export class NeuralTurnTaker {
     this.frameBuf = merged.slice(offset);
 
     if (!this.speaking) {
-      // Keep ~600 ms of audio before speech so the first syllable is never clipped
+      // Keep ~700 ms of audio before speech so soft initial consonants/syllables are never clipped
       this.preRoll.push({ i16: int16, f32 });
-      if (this.preRoll.length > 6) this.preRoll.shift();
+      if (this.preRoll.length > 7) this.preRoll.shift();
       this._phase('idle');
       return;
     }

@@ -7,7 +7,7 @@ import {
   buildSystemInstruction,
   pickLessonTargets,
   buildTranscriptionVocabulary,
-} from './tutors.js?v=20261207a';
+} from './tutors.js?v=20261208a';
 import {
   SPEAKING_FOCUS_MODES,
   analyzeConversationSpeaking,
@@ -61,7 +61,7 @@ import {
   getReadyVoiceAI,
   getVoiceAILoadError,
   NeuralTurnTaker,
-} from './voice-ai.js?v=20261205a';
+} from './voice-ai.js?v=20261208a';
 
 const STORAGE_KEYS = {
   API_KEY: 'fluentcam_gemini_api_key',
@@ -2733,9 +2733,11 @@ async function startCall() {
       isIpadOrIos,
       customVocabulary: buildTranscriptionVocabulary({
         textbook,
+        activePageIdx: state.activeCallPageIdx,
         studentName,
         tutor,
         reviewPhrases: learnerMemory.reviewPhrases,
+        lessonTargets: state.lessonTargets,
       }),
       vocabRejected: false,
     };
@@ -2892,7 +2894,7 @@ async function startCall() {
     if (state.captureAudioCtx.state === 'suspended') {
       await state.captureAudioCtx.resume().catch(() => {});
     }
-    const workletLoadPromise = state.captureAudioCtx.audioWorklet.addModule('./js/audio-worklet.js?v=20261202a');
+    const workletLoadPromise = state.captureAudioCtx.audioWorklet.addModule('./js/audio-worklet.js?v=20261208a');
 
     const connectedModel = await connectLiveWithFallback({
       client: state.liveClient,
@@ -2949,6 +2951,7 @@ async function startCall() {
       pttPressed: false,
       tutorSpeaking: Boolean(state.audioPlayer?.isSpeaking),
       softwareEchoGuard: useStableAudio,
+      adaptiveGain: useStableAudio,
       rawMode: Boolean(neuralEngine),
     });
 
@@ -3052,23 +3055,29 @@ async function startCall() {
     const silentGain = state.captureAudioCtx.createGain();
     silentGain.gain.value = 0;
     if (useStableAudio) {
-      // Gentle WebAudio mic preamp keeps child's voice clear without OS AGC/AEC speaker ducking
+      // Gentle WebAudio voice-clarity chain keeps child's English consonants crisp without OS AGC/AEC speaker ducking
       const micHighpass = state.captureAudioCtx.createBiquadFilter();
       micHighpass.type = 'highpass';
       micHighpass.frequency.value = 100;
+      const micPresence = state.captureAudioCtx.createBiquadFilter();
+      micPresence.type = 'peaking';
+      micPresence.frequency.value = 3000;
+      micPresence.Q.value = 1.0;
+      micPresence.gain.value = 2.5;
       const micPreamp = state.captureAudioCtx.createGain();
-      micPreamp.gain.value = 1.6;
+      micPreamp.gain.value = 1.35;
       const micCompressor = state.captureAudioCtx.createDynamicsCompressor();
-      micCompressor.threshold.value = -24;
-      micCompressor.knee.value = 16;
+      micCompressor.threshold.value = -18;
+      micCompressor.knee.value = 14;
       micCompressor.ratio.value = 3.0;
-      micCompressor.attack.value = 0.008;
-      micCompressor.release.value = 0.15;
+      micCompressor.attack.value = 0.006;
+      micCompressor.release.value = 0.14;
       micSource.connect(micHighpass);
-      micHighpass.connect(micPreamp);
+      micHighpass.connect(micPresence);
+      micPresence.connect(micPreamp);
       micPreamp.connect(micCompressor);
       micCompressor.connect(workletNode);
-      state.captureMicNodes.push(micHighpass, micPreamp, micCompressor, silentGain);
+      state.captureMicNodes.push(micHighpass, micPresence, micPreamp, micCompressor, silentGain);
     } else {
       micSource.connect(workletNode);
       state.captureMicNodes.push(silentGain);
