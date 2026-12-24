@@ -24,7 +24,7 @@ import {
   saveCustomAiTextbook,
   deleteCustomAiTextbook,
 } from './textbooks.js?v=20261124d';
-import { GeminiLiveClient, PcmAudioPlayer, isCannedLlmRefusal } from './gemini-live.js?v=20261224a';
+import { GeminiLiveClient, PcmAudioPlayer, isCannedLlmRefusal } from './gemini-live.js?v=20261224b';
 import { Avatar3DController } from './avatar-3d.js?v=20261224a';
 import { buildClassroomToolDeclarations, playRewardChime } from './classroom-tools.js?v=20261202a';
 import { ClassroomWhiteboard } from './whiteboard.js';
@@ -2045,6 +2045,16 @@ function conversationKeeperTick() {
   if (!k || !state.inCall || state.isReconnecting || state.waitingForNetwork) return;
   if (!state.liveClient?.isOpen() || document.hidden) return;
   const now = Date.now();
+  // Dead-man's switch: if audioPlayer has zero active sources and no new tutor audio for >1.2s,
+  // force it idle so the child's mic can NEVER remain muted by a stuck software echo guard.
+  if (
+    state.audioPlayer?.isSpeaking &&
+    state.audioPlayer.activeSources?.size === 0 &&
+    k.lastTutorAudioAt > 0 &&
+    now - k.lastTutorAudioAt > 1200
+  ) {
+    state.audioPlayer.forceSpeakingIdle();
+  }
   const name = state.activeCallStudentName || getStudentDisplayName();
   const tutorBusy = isTutorBusy() || state.pendingTutorCues.length > 0;
   const studentTalking = isStudentBusy();
@@ -2838,6 +2848,7 @@ async function startCall() {
         keeperOnTutorTurnComplete();
         finalizeActiveTurns();
         state.audioPlayer?.resetTurnAudioStats();
+        state.audioPlayer?.notifyTurnComplete();
         state.turnAudibleChunks = 0;
         state.focusGuard?.notifyTurnComplete();
 
@@ -3001,9 +3012,9 @@ async function startCall() {
         })
       : null;
     if (state.turnTaker) {
-      if (state.audioPlayer?.isSpeaking) state.turnTaker.setTutorSpeaking(true);
       updateNeuralVoiceBadge('idle');
     }
+    setMicTutorSpeakingFlag(Boolean(state.audioPlayer?.isSpeaking));
 
     workletNode.port.onmessage = (event) => {
       const msg = event.data;

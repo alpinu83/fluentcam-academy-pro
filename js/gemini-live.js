@@ -322,21 +322,48 @@ export class PcmAudioPlayer {
 
     source.onended = () => {
       this.activeSources.delete(source);
-      if (this.activeSources.size === 0 && this.ctx && this.ctx.currentTime >= this.nextStartTime - 0.04) {
-        // Brief 180ms grace timer prevents minor network jitter between chunks from flapping isSpeaking false->true
+      if (this.activeSources.size === 0) {
+        // NEVER gate scheduling on ctx.currentTime >= nextStartTime - 0.04:
+        // on Safari/iPadOS/Chrome playback latency, onended can fire >40ms before ctx.currentTime catches up,
+        // which previously skipped scheduling forever and permanently locked isSpeaking=true (muting the child's mic!).
+        const remainingMs = this.ctx ? Math.max(0, (this.nextStartTime - this.ctx.currentTime) * 1000) : 0;
+        const delayMs = Math.min(800, Math.round(remainingMs) + 160);
         if (this.speakingEndTimer) clearTimeout(this.speakingEndTimer);
         this.speakingEndTimer = setTimeout(() => {
           this.speakingEndTimer = null;
-          if (this.activeSources.size === 0 && this.isSpeaking && (!this.ctx || this.ctx.currentTime >= this.nextStartTime - 0.04)) {
+          if (this.activeSources.size === 0 && this.isSpeaking) {
             this.isSpeaking = false;
             this.onSpeakingChange?.(false);
           }
-        }, 180);
+        }, delayMs);
       }
     };
 
     source.start(startTime);
     return true;
+  }
+
+  notifyTurnComplete() {
+    if (this.isSpeaking && this.activeSources.size === 0 && !this.speakingEndTimer) {
+      this.speakingEndTimer = setTimeout(() => {
+        this.speakingEndTimer = null;
+        if (this.activeSources.size === 0 && this.isSpeaking) {
+          this.isSpeaking = false;
+          this.onSpeakingChange?.(false);
+        }
+      }, 120);
+    }
+  }
+
+  forceSpeakingIdle() {
+    if (this.speakingEndTimer) {
+      clearTimeout(this.speakingEndTimer);
+      this.speakingEndTimer = null;
+    }
+    if (this.activeSources.size === 0 && this.isSpeaking) {
+      this.isSpeaking = false;
+      this.onSpeakingChange?.(false);
+    }
   }
 
   interrupt() {
