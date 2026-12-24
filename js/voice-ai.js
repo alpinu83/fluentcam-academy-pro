@@ -23,16 +23,17 @@ export const SMART_TURN_CPU_URL = `${ST_BASE}/smart-turn-v3.2-cpu.onnx`;
 const FRAME = 512; // Silero v5 frame at 16 kHz (32 ms)
 const FRAME_MS = 32;
 const CONTEXT = 64;
-const SLOW_SMART_TURN_MS = 700; // if Smart Turn is slower than this on a device, fall back to timed waiting
+const SLOW_SMART_TURN_MS = 350; // if Smart Turn is slower than this on a device, fall back to timed waiting
 // ESL elementary-learner patience thresholds:
 // Korean elementary students often pause 0.5-0.9s mid-sentence with flat/falling pitch to recall English words.
-const SMART_PREDICT_SILENCE_MS = 512; // wait >0.5s before checking end-of-turn so quick breaths never close early
-const SMART_MIN_VOICED_MS = 450; // ignore tiny starts ("I...", "Um...") — always give them full patient wait
-const SMART_FULL_VOICED_MS = 900; // full phrase/sentence threshold
-const SMART_COMPLETE_PROB_FULL = 0.78; // high confidence needed to close a full phrase early
-const SMART_COMPLETE_PROB_SHORT = 0.88; // very high confidence needed to close a short 1-2 word reply early
+const SMART_PREDICT_SILENCE_MS = 480; // wait ~0.5s before checking end-of-turn so quick breaths never close early
+const SMART_MIN_VOICED_MS = 380; // ignore tiny starts ("I...", "Um...") — always give them full patient wait
+const SMART_FULL_VOICED_MS = 850; // full phrase/sentence threshold
+const SMART_COMPLETE_PROB_FULL = 0.72; // confidence needed to close a full phrase promptly
+const SMART_COMPLETE_PROB_SHORT = 0.82; // confidence needed to close a short 1-2 word reply promptly
+// Only genuine mid-sentence cliffhangers (never complete short-answer endings like "Yes, I can" / "Yes, I am")
 const INCOMPLETE_TRAILING_RE =
-  /(?:[,…\-]|\.\.\.|\b(?:um+|uh+|erm+|hmm+|and|but|or|so|because|when|if|that|which|who|where|while|to|the|a|an|my|your|his|her|our|their|in|on|at|with|for|of|from|into|about|is|am|are|was|were|will|would|can|could|want|like|have|has|had|think|going|very|really))$/i;
+  /(?:[,…\-]|\.\.\.|\b(?:um+|uh+|erm+|hmm+|and|but|or|so|because|when|if|that|which|who|where|while|to|the|a|an|my|your|his|her|our|their|in|on|at|with|for|of|from|into|about))$/i;
 
 export function hasIncompleteTrailingWord(text) {
   const clean = String(text || '').trim();
@@ -241,7 +242,8 @@ export class NeuralTurnTaker {
     this.cb = callbacks;
     this.tutorSpeaking = false;
     this.softwareEchoGuard = Boolean(softwareEchoGuard);
-    this.chain = Promise.resolve();
+    this._queue = [];
+    this._draining = false;
     this.frameBuf = new Float32Array(0);
     this.preRoll = [];
     this.setOptions({ sensitivity, turnWaitMs, softwareEchoGuard });
@@ -265,6 +267,7 @@ export class NeuralTurnTaker {
       heldThroughPauses: 0,
       heldIncompleteText: 0,
       smartTurnDisabledSlow: false,
+      droppedBacklogChunks: 0,
     };
     this._resetTurn();
   }
@@ -282,12 +285,13 @@ export class NeuralTurnTaker {
     if (typeof softwareEchoGuard === 'boolean') this.softwareEchoGuard = softwareEchoGuard;
     if (Number.isFinite(turnWaitMs)) this.turnWaitMs = Math.max(1200, Math.min(4500, turnWaitMs));
     const p = {
-      low: { pos: 0.4, onsetMs: 96 },
-      medium: { pos: 0.46, onsetMs: 128 },
+      low: { pos: 0.42, onsetMs: 96 },
+      medium: { pos: 0.48, onsetMs: 128 },
       high: { pos: 0.58, onsetMs: 192 },
-    }[this.sensitivity] || { pos: 0.46, onsetMs: 128 };
+    }[this.sensitivity] || { pos: 0.48, onsetMs: 128 };
     this.posThreshold = p.pos;
-    this.negThreshold = Math.max(0.18, p.pos - 0.16);
+    // Keep negThreshold high enough that faint ambient hum cannot keep resetting silenceMs
+    this.negThreshold = Math.max(0.28, p.pos - 0.14);
     this.onsetMs = p.onsetMs;
   }
 
@@ -295,6 +299,7 @@ export class NeuralTurnTaker {
     const next = Boolean(isSpeaking);
     this.tutorSpeaking = next;
     if (this.tutorSpeaking && this.softwareEchoGuard) {
+      this._queue.length = 0;
       this.preRoll = [];
       this.posRunMs = 0;
       if (this.speaking) {
@@ -325,6 +330,7 @@ export class NeuralTurnTaker {
 
   /** Drop the current turn without signalling (e.g. after a reconnect). */
   reset() {
+    this._queue.length = 0;
     this._resetTurn();
     this.preRoll = [];
     this.frameBuf = new Float32Array(0);
@@ -334,12 +340,42 @@ export class NeuralTurnTaker {
   }
 
   pushChunk(int16) {
-    const chunk = int16.slice(0);
-    this.chain = this.chain.then(() => this._processChunk(chunk)).catch((err) => {
+    // Skip queuing silent mic chunks while tutor echo guard is active (saves 100% of Silero ONNX CPU!)
+    if (!this.speaking && this.tutorSpeaking && (this.softwareEchoGuard || this.sensitivity === 'high')) {
+      this.posRunMs = 0;
+      this.preRoll = [];
+      return Promise.resolve();
+    }
+    // Real-time backpressure guard: never allow an unbounded backlog of 100ms chunks to build up
+    // (previously caused 10-20s delayed tutor replies & freezes on busy devices).
+    if (this._queue.length >= 4) {
+      this._queue.shift();
+      this.stats.droppedBacklogChunks += 1;
+    }
+    this._queue.push(int16.slice(0));
+    if (!this._draining) {
+      this._draining = true;
+      this._drainQueue();
+    }
+    return Promise.resolve();
+  }
+
+  async _drainQueue() {
+    try {
+      while (this._queue.length > 0) {
+        const next = this._queue.shift();
+        await this._processChunk(next);
+      }
+    } catch (err) {
       console.warn('[voice-ai] chunk error', err);
       this.cb.onError?.(err);
-    });
-    return this.chain;
+    } finally {
+      this._draining = false;
+      if (this._queue.length > 0) {
+        this._draining = true;
+        this._drainQueue();
+      }
+    }
   }
 
   _phase(phase) {
@@ -349,6 +385,12 @@ export class NeuralTurnTaker {
   }
 
   async _processChunk(int16) {
+    if (!this.speaking && this.tutorSpeaking && (this.softwareEchoGuard || this.sensitivity === 'high')) {
+      this.posRunMs = 0;
+      this.preRoll = [];
+      this._phase('idle');
+      return;
+    }
     const f32 = new Float32Array(int16.length);
     for (let i = 0; i < int16.length; i++) f32[i] = int16[i] / 32768;
     const merged = new Float32Array(this.frameBuf.length + f32.length);
@@ -379,6 +421,7 @@ export class NeuralTurnTaker {
           startedNow = true;
           this.voicedMs = this.posRunMs;
           this.silenceMs = 0;
+          this.quietMs = 0;
           this.turnMs = 0;
           this.smartTurn?.reset();
           for (const pre of this.preRoll) this.smartTurn?.push(pre.f32, 16000);
@@ -390,8 +433,8 @@ export class NeuralTurnTaker {
       this.smartTurn?.push(frame.slice(0), 16000);
       this.turnMs += FRAME_MS;
       this.quietMs = prob >= this.posThreshold ? 0 : this.quietMs + FRAME_MS;
-      if (this.quietMs >= this.turnWaitMs + 1400) {
-        // Faint room noise kept nudging the detector just above "silence": close the turn anyway
+      if (this.quietMs >= this.turnWaitMs + 600) {
+        // Faint room noise kept nudging the detector just above "silence": close the turn promptly
         ended = 'timeout_noise_floor';
         break;
       }
@@ -409,7 +452,7 @@ export class NeuralTurnTaker {
       if (this.smartTurn && !this.predictedThisPause && this.silenceMs >= SMART_PREDICT_SILENCE_MS && this.voicedMs >= SMART_MIN_VOICED_MS) {
         this.predictedThisPause = true;
         if (hasIncompleteTrailingWord(this.partialTranscript)) {
-          // Child clearly ended on a mid-sentence word ("because...", "I want...", "um...") -> keep waiting!
+          // Child clearly ended on a mid-sentence word ("because...", "and...", "um...") -> keep waiting!
           this.smartVerdict = 'incomplete';
           this.stats.smartIncomplete += 1;
           this.stats.heldIncompleteText += 1;
@@ -430,16 +473,16 @@ export class NeuralTurnTaker {
             } else if (r.probability >= neededProb) {
               this.smartVerdict = 'complete';
               this.stats.smartComplete += 1;
-            } else if (r.probability < 0.5) {
+            } else if (r.probability < 0.45) {
               this.smartVerdict = 'incomplete';
               this.stats.smartIncomplete += 1;
             } else {
-              // Borderline 0.50..0.78 on an ESL child: don't cut off early, wait full turnWaitMs
+              // Borderline 0.45..0.72 on an ESL child: wait turnWaitMs
               this.smartVerdict = 'uncertain';
               this.stats.smartIncomplete += 1;
             }
             this.lastSmartProb = r.probability;
-            if (this.stats.smartTurnCalls >= 3 && this.stats.smartTurnTotalMs / this.stats.smartTurnCalls > SLOW_SMART_TURN_MS) {
+            if (this.stats.smartTurnCalls >= 2 && this.stats.smartTurnTotalMs / this.stats.smartTurnCalls > SLOW_SMART_TURN_MS) {
               this.stats.smartTurnDisabledSlow = true;
               this.smartTurn = null; // too slow on this device: use timed waiting for the rest of the class
             }
@@ -450,18 +493,18 @@ export class NeuralTurnTaker {
         }
       }
 
-      const maxWait = this.turnWaitMs + 1000;
+      const maxWait = this.turnWaitMs + 600;
       const completeSilenceMs =
         this.voicedMs >= SMART_FULL_VOICED_MS
-          ? Math.max(850, Math.round(this.turnWaitMs * 0.42))
-          : Math.max(1200, Math.round(this.turnWaitMs * 0.58));
+          ? Math.max(700, Math.round(this.turnWaitMs * 0.35))
+          : Math.max(950, Math.round(this.turnWaitMs * 0.48));
       if (this.smartVerdict === 'complete' && !hasIncompleteTrailingWord(this.partialTranscript) && this.silenceMs >= completeSilenceMs) {
         ended = 'smart_complete';
       } else if (this.smartVerdict === 'incomplete' && this.silenceMs >= maxWait) {
         ended = 'timeout_after_incomplete';
       } else if ((!this.smartVerdict || this.smartVerdict === 'uncertain') && this.silenceMs >= this.turnWaitMs) {
         ended = 'timeout';
-      } else if (this.turnMs >= 25000) {
+      } else if (this.turnMs >= 20000) {
         ended = 'max_length';
       }
       if (ended) break;

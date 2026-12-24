@@ -404,7 +404,7 @@ export class ClassroomFocusGuard {
       this.cameraAiStatus = 'active';
       this._emitStatus(this.focusState, this._labelForState(this.focusState));
 
-      this.cameraTimer = setInterval(() => this._sampleCameraFrame(), 1300);
+      this.cameraTimer = setInterval(() => this._sampleCameraFrame(), 2400);
     } catch (err) {
       console.warn('[FocusGuard] On-device camera AI unavailable, continuing with tab & silence guard:', err);
       this.cameraAiStatus = 'unavailable';
@@ -474,7 +474,7 @@ export class ClassroomFocusGuard {
 
   _sampleCameraFrame() {
     if (!this.running || !this.enabled || !this.landmarker || !this.isCallActive()) return;
-    if (document.hidden || this.isReconnecting()) return;
+    if (document.hidden || this.isReconnecting() || this.isTutorSpeaking()) return;
     if (!this.isCamEnabled()) {
       this.noFaceSince = 0;
       this.lookAwaySince = 0;

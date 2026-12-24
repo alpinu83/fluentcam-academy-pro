@@ -24,8 +24,8 @@ import {
   saveCustomAiTextbook,
   deleteCustomAiTextbook,
 } from './textbooks.js?v=20261124d';
-import { GeminiLiveClient, PcmAudioPlayer, isCannedLlmRefusal } from './gemini-live.js?v=20261207a';
-import { Avatar3DController } from './avatar-3d.js?v=20261202a';
+import { GeminiLiveClient, PcmAudioPlayer, isCannedLlmRefusal } from './gemini-live.js?v=20261224a';
+import { Avatar3DController } from './avatar-3d.js?v=20261224a';
 import { buildClassroomToolDeclarations, playRewardChime } from './classroom-tools.js?v=20261202a';
 import { ClassroomWhiteboard } from './whiteboard.js';
 import { loadFsrsDeck, ingestLessonIntoFsrsDeck } from './fsrs.js';
@@ -54,14 +54,14 @@ import {
   ClassroomFocusGuard,
   FOCUS_SENSITIVITY_CONFIG,
   formatFocusElapsed,
-} from './focus-guard.js?v=20261206a';
+} from './focus-guard.js?v=20261224a';
 import {
   loadVoiceAI,
   waitForVoiceAI,
   getReadyVoiceAI,
   getVoiceAILoadError,
   NeuralTurnTaker,
-} from './voice-ai.js?v=20261208a';
+} from './voice-ai.js?v=20261224a';
 
 const STORAGE_KEYS = {
   API_KEY: 'fluentcam_gemini_api_key',
@@ -975,7 +975,10 @@ function restoreSettings() {
         state.reportModel =
           saved.reportModel === 'gemini-2.5-flash' ? 'gemini-3.8-flash' : saved.reportModel;
       }
-      if (typeof saved.videoIntervalMs === 'number') state.videoIntervalMs = saved.videoIntervalMs;
+      if (typeof saved.videoIntervalMs === 'number') {
+        // Legacy default 1200ms caused main-thread JPEG stalls & Gemini Live audio stutter; migrate to 0 (manual snapshot)
+        state.videoIntervalMs = saved.videoIntervalMs === 1200 ? 0 : saved.videoIntervalMs;
+      }
       if (typeof saved.shareCamera === 'boolean') state.shareCamera = saved.shareCamera;
     }
   } catch {
@@ -1768,7 +1771,17 @@ function updateCallPaceUI(paceKey) {
 // App-generated messages (page sync, quiz answers, focus nudges, class timer) are held until the
 // tutor finishes speaking, so the teacher is never cut off mid-sentence. Safety: sent after 12s anyway.
 function isTutorBusy() {
-  return Boolean(state.audioPlayer?.isSpeaking || state.tutorTurnActive);
+  if (state.audioPlayer?.isSpeaking) return true;
+  if (state.tutorTurnActive) {
+    const lastAudio = state.keeper?.lastTutorAudioAt || 0;
+    if (lastAudio > 0 && Date.now() - lastAudio > 4500) {
+      // Self-heal if Gemini Live stalled before sending turnComplete so keeper never deadlocks
+      state.tutorTurnActive = false;
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 function isStudentBusy() {
@@ -2058,12 +2071,12 @@ function conversationKeeperTick() {
 
   // 2) Unanswered turn: the child finished speaking and the tutor never replied
   if (k.studentEndedAt && k.lastTutorAudioAt < k.studentEndedAt) {
-    const waitMs = k.rescueCount === 0 ? 4500 : 6500;
+    const waitMs = k.rescueCount === 0 ? 2800 : 4500;
     if (now - k.studentEndedAt < waitMs) return;
     const said = k.studentTurnText.trim();
     if (!said) {
       // Never kill/reconnect the Live session over an empty transcript (could be a cough/noise/sigh).
-      if (k.rescueCount === 0 && k.studentBurstMs >= 700) {
+      if (k.rescueCount === 0 && k.studentBurstMs >= 350) {
         k.rescueCount += 1;
         k.studentEndedAt = now;
         k.stats.unansweredRescues += 1;

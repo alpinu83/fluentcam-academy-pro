@@ -15,6 +15,9 @@ export class Avatar3DController {
     this.currentUrl = null;
     this.ownsAudioCtx = true;
     this._onVisibilityChange = null;
+    this._cachedMorphMeshes = [];
+    this._cachedBones = [];
+    this._sanitizeFrameCounter = 0;
   }
 
   _pauseRenderLoop() {
@@ -35,38 +38,48 @@ export class Avatar3DController {
     }
   }
 
-  _sanitizeRigAndMorphs() {
+  _cacheRigAndMorphTargets() {
+    this._cachedMorphMeshes = [];
+    this._cachedBones = [];
     if (!this.head?.scene) return;
     this.head.scene.traverse((obj) => {
       if (obj.isMesh && Array.isArray(obj.morphTargetInfluences)) {
-        for (let i = 0; i < obj.morphTargetInfluences.length; i++) {
-          const v = obj.morphTargetInfluences[i];
-          if (!Number.isFinite(v)) {
-            obj.morphTargetInfluences[i] = 0;
-          }
-        }
+        this._cachedMorphMeshes.push(obj);
       }
       if (obj.isBone) {
-        if (
-          !Number.isFinite(obj.scale.x) ||
-          !Number.isFinite(obj.scale.y) ||
-          !Number.isFinite(obj.scale.z) ||
-          obj.scale.x < 0.7 ||
-          obj.scale.y < 0.7 ||
-          obj.scale.z < 0.7
-        ) {
-          obj.scale.set(1, 1, 1);
-        }
-        if (
-          !Number.isFinite(obj.quaternion.x) ||
-          !Number.isFinite(obj.quaternion.y) ||
-          !Number.isFinite(obj.quaternion.z) ||
-          !Number.isFinite(obj.quaternion.w)
-        ) {
-          obj.quaternion.identity();
-        }
+        this._cachedBones.push(obj);
       }
     });
+  }
+
+  _sanitizeRigAndMorphs() {
+    for (let m = 0; m < this._cachedMorphMeshes.length; m++) {
+      const inf = this._cachedMorphMeshes[m].morphTargetInfluences;
+      for (let i = 0; i < inf.length; i++) {
+        if (!Number.isFinite(inf[i])) inf[i] = 0;
+      }
+    }
+    for (let b = 0; b < this._cachedBones.length; b++) {
+      const obj = this._cachedBones[b];
+      if (
+        !Number.isFinite(obj.scale.x) ||
+        !Number.isFinite(obj.scale.y) ||
+        !Number.isFinite(obj.scale.z) ||
+        obj.scale.x < 0.7 ||
+        obj.scale.y < 0.7 ||
+        obj.scale.z < 0.7
+      ) {
+        obj.scale.set(1, 1, 1);
+      }
+      if (
+        !Number.isFinite(obj.quaternion.x) ||
+        !Number.isFinite(obj.quaternion.y) ||
+        !Number.isFinite(obj.quaternion.z) ||
+        !Number.isFinite(obj.quaternion.w)
+      ) {
+        obj.quaternion.identity();
+      }
+    }
   }
 
   async init({ avatarUrl, body = 'F', mood = 'happy', audioCtx = null }) {
@@ -140,6 +153,7 @@ export class Avatar3DController {
         }
       );
 
+      this._cacheRigAndMorphTargets();
       this._sanitizeRigAndMorphs();
       this.currentUrl = avatarUrl;
       this.head.start();
@@ -177,7 +191,9 @@ export class Avatar3DController {
         } catch {
           // ignore
         }
-        this._sanitizeRigAndMorphs();
+        if ((++this._sanitizeFrameCounter & 15) === 0) {
+          this._sanitizeRigAndMorphs();
+        }
       };
 
       let lastEnded = 0;

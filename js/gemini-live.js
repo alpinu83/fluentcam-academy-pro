@@ -128,6 +128,10 @@ export class PcmAudioPlayer {
     this.volumeBoost = Math.max(0.8, Math.min(2.6, Number(volumeBoost) || 1.5));
     this.levelerState = { gain: 1.3 };
     this.isSpeaking = false;
+    this.speakingEndTimer = null;
+    this.jitterBufferSec = 0.095; // starts at 95ms cushion; adapts up to 220ms if Wi-Fi/CPU underruns occur
+    this.underrunCount = 0;
+    this.cleanChunksStreak = 0;
     this.totalSpeakingMs = 0;
     this.audibleChunksCount = 0;
     this.silentChunksStreak = 0;
@@ -275,7 +279,27 @@ export class PcmAudioPlayer {
     this.onAudibleAudio?.(this.audibleChunksCount);
 
     const now = this.ctx.currentTime;
-    const isFreshStart = !this.isSpeaking || this.nextStartTime < now + 0.005;
+    const isUnderrun = this.isSpeaking && this.nextStartTime < now + 0.008;
+    const isFreshStart = !this.isSpeaking || isUnderrun;
+
+    if (isUnderrun) {
+      this.underrunCount += 1;
+      this.cleanChunksStreak = 0;
+      // Dynamically widen jitter cushion up to 220ms when Wi-Fi or CPU hiccups cause underruns
+      this.jitterBufferSec = Math.min(0.22, this.jitterBufferSec + 0.035);
+    } else if (this.isSpeaking) {
+      this.cleanChunksStreak += 1;
+      if (this.cleanChunksStreak >= 40 && this.jitterBufferSec > 0.095) {
+        this.jitterBufferSec = Math.max(0.095, this.jitterBufferSec - 0.015);
+        this.cleanChunksStreak = 0;
+      }
+    }
+
+    if (this.speakingEndTimer) {
+      clearTimeout(this.speakingEndTimer);
+      this.speakingEndTimer = null;
+    }
+
     const { float32 } = levelPcmChunk(int16, this.levelerState, sampleRate, isFreshStart);
 
     const audioBuffer = this.ctx.createBuffer(1, float32.length, sampleRate);
@@ -285,8 +309,8 @@ export class PcmAudioPlayer {
     source.buffer = audioBuffer;
     source.connect(this.inputNode);
 
-    // 45ms cushion on fresh turn/underrun prevents choppy Wi-Fi jitter; continuous chunks chain seamlessly
-    const startTime = isFreshStart ? Math.max(now + 0.045, this.nextStartTime) : this.nextStartTime;
+    // Adaptive jitter cushion (95ms..220ms) absorbs Wi-Fi bursts & main-thread hiccups without choppy gaps
+    const startTime = isFreshStart ? Math.max(now + this.jitterBufferSec, this.nextStartTime) : this.nextStartTime;
     this.nextStartTime = startTime + audioBuffer.duration;
     this.totalSpeakingMs += audioBuffer.duration * 1000;
 
@@ -299,8 +323,15 @@ export class PcmAudioPlayer {
     source.onended = () => {
       this.activeSources.delete(source);
       if (this.activeSources.size === 0 && this.ctx && this.ctx.currentTime >= this.nextStartTime - 0.04) {
-        this.isSpeaking = false;
-        this.onSpeakingChange?.(false);
+        // Brief 180ms grace timer prevents minor network jitter between chunks from flapping isSpeaking false->true
+        if (this.speakingEndTimer) clearTimeout(this.speakingEndTimer);
+        this.speakingEndTimer = setTimeout(() => {
+          this.speakingEndTimer = null;
+          if (this.activeSources.size === 0 && this.isSpeaking && (!this.ctx || this.ctx.currentTime >= this.nextStartTime - 0.04)) {
+            this.isSpeaking = false;
+            this.onSpeakingChange?.(false);
+          }
+        }, 180);
       }
     };
 
@@ -309,6 +340,10 @@ export class PcmAudioPlayer {
   }
 
   interrupt() {
+    if (this.speakingEndTimer) {
+      clearTimeout(this.speakingEndTimer);
+      this.speakingEndTimer = null;
+    }
     for (const source of this.activeSources) {
       try {
         source.stop();
